@@ -1,11 +1,14 @@
 import base64
+import gc
 import hashlib
+import io
 import json
 import os
 import struct
 import tempfile
 import time
 import unittest
+import weakref
 from unittest.mock import Mock, patch
 
 import numpy as np
@@ -1609,6 +1612,63 @@ class FaceLoginRouteTests(unittest.TestCase):
 
 
 class FaceFrameAndLivenessTests(unittest.TestCase):
+    def test_sqlite_cleanup_stress_tracks_formerly_suspect_test_pair(self):
+        test_names = (
+            "test_face_inference_limit_is_database_global_and_expires",
+            "test_face_and_password_lockouts_are_separate_and_expire_independently",
+        )
+        connection_records = []
+        original_connect = database.sqlite3.connect
+
+        def mark_finalized(record):
+            if not record["closed"]:
+                record["finalized_open"] = True
+
+        class TrackedConnection(database.sqlite3.Connection):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                self.record = {
+                    "id": id(self),
+                    "closed": False,
+                    "finalized_open": False,
+                }
+                connection_records.append(self.record)
+                weakref.finalize(self, mark_finalized, self.record)
+
+            def close(self):
+                super().close()
+                self.record["closed"] = True
+
+        def tracked_connect(*args, **kwargs):
+            kwargs["factory"] = TrackedConnection
+            return original_connect(*args, **kwargs)
+
+        test_cases = [
+            FaceFrameAndLivenessTests(test_name)
+            for test_name in test_names
+        ]
+        with patch.object(database.sqlite3, "connect", side_effect=tracked_connect):
+            for iteration in range(1, 21):
+                suite = unittest.TestSuite(test_cases)
+                result = unittest.TextTestRunner(stream=io.StringIO()).run(suite)
+                self.assertTrue(result.wasSuccessful(), f"pair failed on iteration {iteration}")
+                gc.collect()
+                open_connections = [
+                    record for record in connection_records if not record["closed"]
+                ]
+                finalized_open = [
+                    record for record in connection_records if record["finalized_open"]
+                ]
+                print(
+                    "SQLite stress iteration "
+                    f"{iteration}/20: opened={len(connection_records)}, "
+                    f"explicitly_closed={sum(record['closed'] for record in connection_records)}, "
+                    f"open={len(open_connections)}, "
+                    f"finalized_without_close={len(finalized_open)}"
+                )
+                self.assertEqual(open_connections, [])
+                self.assertEqual(finalized_open, [])
+
     def test_frame_parser_rejects_bad_type_excess_frames_and_oversized_dimensions(self):
         invalid_content_type = [
             {"content_type": "image/gif", "data": _FRAME_REQUEST[0]["data"]}
