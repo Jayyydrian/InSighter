@@ -230,3 +230,5 @@ database.db.enc
 database.db.plaintext-backup
 database.db.*
 llm_usage_log.jsonl
+/face_models/
+/models/face_auth/

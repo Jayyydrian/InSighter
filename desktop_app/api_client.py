@@ -8,6 +8,7 @@ import html
 import logging
 import os
 import re
+import base64
 from urllib.parse import urlencode, urlsplit
 
 import requests
@@ -30,6 +31,7 @@ class ApiClient:
         self.session = requests.Session()
         self.username = None
         self.role = None
+        self.auth_method = None
         self._csrf_token = None
 
     def _refresh_csrf_token(self):
@@ -77,6 +79,14 @@ class ApiClient:
             raise ApiError(None, "Could not reach the InSighter backend.") from exc
 
     @staticmethod
+    def _face_frame_payload(frame):
+        image_type = "image/jpeg" if frame.startswith(b"\xff\xd8") else "image/png"
+        return {
+            "content_type": image_type,
+            "data": base64.b64encode(frame).decode("ascii"),
+        }
+
+    @staticmethod
     def _unexpected_response(log_message, *args):
         logger.warning(log_message, *args)
         error = ApiError(None, "The backend returned an unexpected response.")
@@ -106,6 +116,7 @@ class ApiClient:
             self._refresh_csrf_token()
             probe = self._request("GET", "/api/whoami")
             self.role = self._json(probe, "/api/whoami").get("role")
+            self.auth_method = "password"
             return True
         if resp.status_code in (401, 429):
             match = re.search(r'<div class="error">(.*?)</div>', resp.text, re.DOTALL)
@@ -120,7 +131,139 @@ class ApiClient:
         self._request("POST", "/logout")
         self.username = None
         self.role = None
+        self.auth_method = None
         self._csrf_token = None
+
+    def get_face_login_enabled(self):
+        if not BASE_URL:
+            logger.warning("Face sign-in is unavailable because the backend URL is unset.")
+            return False
+        response = self._request("GET", "/api/features")
+        if response.status_code != 200:
+            raise self._unexpected_response(
+                "The backend feature response was unavailable."
+            )
+        features = self._json(response, "/api/features")
+        if not isinstance(features, dict) or not isinstance(
+            features.get("face_login"), bool
+        ):
+            raise self._unexpected_response(
+                "The backend feature response was invalid."
+            )
+        return features["face_login"]
+
+    def begin_face_login(self, username):
+        challenge = self._request("POST", "/api/face/challenge", json={"username": username})
+        if challenge.status_code != 200:
+            raise self._face_error(challenge.status_code)
+        challenge_payload = self._json(challenge, "/api/face/challenge")
+        if not isinstance(challenge_payload, dict):
+            raise self._unexpected_response(
+                "The face challenge response was invalid."
+            )
+        nonce = challenge_payload.get("nonce")
+        sequence = challenge_payload.get("sequence")
+        if (
+            not isinstance(nonce, str)
+            or not nonce
+            or not isinstance(sequence, list)
+            or len(sequence) != 3
+            or any(
+                not isinstance(prompt, str)
+                or prompt not in {"left", "right"}
+                for prompt in sequence
+            )
+        ):
+            raise self._unexpected_response(
+                "The face challenge response was invalid."
+            )
+        return {"nonce": nonce, "sequence": sequence}
+
+    def face_login(self, username, frames, challenge=None):
+        challenge = challenge or self.begin_face_login(username)
+        response = self._request(
+            "POST",
+            "/api/face/login",
+            json={
+                "username": username,
+                "nonce": challenge["nonce"],
+                "sequence": challenge["sequence"],
+                "frames": [self._face_frame_payload(frame) for frame in frames],
+            },
+        )
+        if response.status_code != 200:
+            raise self._face_error(response.status_code)
+        result = self._json(response, "/api/face/login")
+        if not isinstance(result, dict) or result.get("authenticated") is not True:
+            raise ApiError(401, "Face sign-in failed.")
+        self._refresh_csrf_token()
+        identity = self._request("GET", "/api/whoami")
+        if identity.status_code != 200:
+            raise ApiError(
+                identity.status_code,
+                "Could not establish a secure backend session.",
+            )
+        identity_payload = self._json(identity, "/api/whoami")
+        role = identity_payload.get("role") if isinstance(identity_payload, dict) else None
+        if not isinstance(role, str):
+            raise self._unexpected_response(
+                "The authenticated face session did not include a role."
+            )
+        self.username = username
+        self.role = role
+        self.auth_method = "face"
+        return True
+
+    def enroll_face_template(self, frames, password):
+        response = self._request(
+            "POST",
+            "/api/face/enroll",
+            json={
+                "frames": [self._face_frame_payload(frame) for frame in frames],
+                "password": password,
+                "consent": True,
+            },
+        )
+        if response.status_code != 200:
+            raise self._face_error(response.status_code)
+        result = self._json(response, "/api/face/enroll")
+        if not isinstance(result, dict) or result.get("enrolled") is not True:
+            raise ApiError(400, "Face-template enrollment failed.")
+        return True
+
+    def delete_face_template(self, password):
+        response = self._request(
+            "DELETE",
+            "/api/face/template",
+            json={"password": password},
+        )
+        if response.status_code != 200:
+            raise self._face_error(response.status_code)
+        result = self._json(response, "/api/face/template")
+        if not isinstance(result, dict):
+            raise self._unexpected_response(
+                "The face-template deletion response was invalid."
+            )
+        if result.get("deleted") is not True:
+            return False
+        return True
+
+    @staticmethod
+    def _face_error(status_code):
+        if status_code == 401:
+            message = "Face sign-in failed."
+        elif status_code == 403:
+            message = (
+                "The current password was rejected or the account is not eligible "
+                "for face authentication."
+            )
+        elif status_code == 429:
+            message = "Face authentication is temporarily rate-limited."
+        elif status_code in (404, 503):
+            message = "Face authentication is unavailable."
+        else:
+            message = "The face-authentication request failed."
+        return ApiError(status_code, message)
 
     # ── Data endpoints ───────────────────────────────────────────────────
     def get_scores(self):
