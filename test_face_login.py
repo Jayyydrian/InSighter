@@ -1600,7 +1600,7 @@ class FaceLoginRouteTests(unittest.TestCase):
                 )
                 # The identifiers come from sqlite_master and are escaped above.
                 for row in conn.execute(
-                    f'SELECT {quoted_columns} FROM "{escaped_table}"'
+                    f'SELECT {quoted_columns} FROM "{escaped_table}"'  # nosec B608
                 ):
                     for value in row:
                         if isinstance(value, bytes):
