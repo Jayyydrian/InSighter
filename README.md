@@ -111,6 +111,14 @@ encryption is required.
 When SQLCipher is unavailable, the application uses plaintext SQLite and
 `INSIGHTER_DB_KEY` has no effect; the key does not encrypt that database.
 
+Optional face authentication uses a separate `INSIGHTER_FACE_KEY` of at least
+32 bytes when `INSIGHTER_FACE_LOGIN=1`. It is independent of the Flask signing
+key and must be backed up securely. To rotate it, set
+`INSIGHTER_FACE_OLD_KEY` and `INSIGHTER_FACE_NEW_KEY`, then run
+`python scripts/rotate_face_key.py`; the script creates a non-overwriting
+database backup before re-encrypting templates. Test rotation against a
+throwaway database before using it with an existing installation.
+
 ### Desktop startup and local secrets
 
 The desktop launcher reports the selected database path and writes startup diagnostics

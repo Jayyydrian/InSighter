@@ -1,0 +1,32 @@
+# Python 3.11 face PoC CPU baseline. Install only in a dedicated external venv.
+# InsightFace declares opencv-python. Keep its runtime dependencies explicit
+# and install this complete set with pip --no-deps to use the headless wheel.
+numpy==2.4.6
+insightface==2.1
+opencv-python-headless==5.0.0.93
+onnxruntime==1.30.0
+onnx==1.23.2
+protobuf==7.36.2
+flatbuffers==25.12.19
+packaging==26.3
+requests==2.34.2
+scikit-image==0.26.0
+scipy==1.17.1
+tqdm==4.70.1
+certifi==2026.10.23
+charset-normalizer==3.5.2
+idna==3.20
+imageio==2.38.1
+lazy-loader==0.6
+ml_dtypes==0.6.0
+networkx==3.6.1
+pillow==13.0.0
+tifffile==2026.3.3
+typing_extensions==4.16.0
+urllib3==2.8.0
+colorama==0.4.6
+
+# GPU benchmark alternative: replace onnxruntime with
+# onnxruntime-gpu[cuda,cudnn]==1.30.0.
+# ONNX Runtime 1.30.0 GPU uses CUDA 13.0 and cuDNN 9.x; see the STOP POINT 1
+# GPU setup plan before installing any CUDA/cuDNN runtime.

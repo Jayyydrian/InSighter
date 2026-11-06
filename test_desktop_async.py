@@ -218,6 +218,7 @@ class ApiClientTransportTest(unittest.TestCase):
             ]
             self.assertTrue(client.login("admin", "secret"))
         self.assertEqual(client.role, "admin")
+        self.assertEqual(client.auth_method, "password")
 
         client = ApiClient()
         with patch.object(client.session, "request") as request:
