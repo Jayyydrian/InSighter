@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>WebAuthn registration - InSighter</title>
+    <script src="/webauthn/registration.js" defer></script>
+  </head>
+  <body>
+    <main>
+      <h1>Security key registration</h1>
+      <p>This development page uses a platform authenticator such as Windows Hello.</p>
+      <p id="status" role="status" aria-live="polite"></p>
+      <section id="login-section" hidden>
+        <h2>Sign in</h2>
+        <form id="login-form">
+          <label>Username <input name="username" autocomplete="username" required></label>
+          <label>Password <input name="password" type="password" autocomplete="current-password" required></label>
+          <button type="submit">Sign in</button>
+        </form>
+      </section>
+      <section id="credential-section" hidden>
+        <p>Signed in as <span id="account-name"></span>.</p>
+        <h2>Register a platform authenticator</h2>
+        <form id="registration-form">
+          <label>Current password
+            <input id="registration-password" type="password" autocomplete="current-password" required>
+          </label>
+          <label>
+            <input id="registration-consent" type="checkbox" required>
+            I consent to register a passkey for this account.
+          </label>
+          <button type="submit">Register passkey</button>
+        </form>
+        <h2>Registered credentials</h2>
+        <ul id="credentials"></ul>
+        <label>Current password for revocation
+          <input id="revocation-password" type="password" autocomplete="current-password">
+        </label>
+      </section>
+    </main>
+  </body>
+</html>
