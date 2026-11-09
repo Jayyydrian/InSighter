@@ -1,89 +1,73 @@
 # Face Pilot Runbook Draft
 
-This is a draft for an approved capstone pilot only. Do not use real participant data until consent and partner DPO review are complete. Do not use an existing photo folder, production database, or drive-root output path. Keep face login off and leave the recognition threshold unchanged.
+This is a draft for an approved capstone pilot only, not authorization to collect data or enable face login. Do not use real participant data until consent and partner DPO review are complete. Keep face login off and the recognition threshold unchanged outside an explicitly approved disposable test.
 
-## Isolated run folder
+## Locked run folder and environment
 
-Choose a unique run identifier and create an access-restricted folder below the operator's profile (not a drive root). The input dataset must be a separately approved folder and must not be inside the output folder.
+Use the face-evaluation environment and a locked folder below the operator's profile. Never use a drive root for input or output. The example creates folders but does not change the live shell's `USERPROFILE`; pass the disposable profile to the wrapper. Do not clear inherited environment variables that the evaluator needs. The wrapper clears child `INSIGHTER_*` variables, so pass every required one explicitly with `-ExtraEnv`.
 
 ```powershell
+$facePython = 'C:\Users\63961\face_poc_env\Scripts\python.exe'
 $runId = Get-Date -Format 'yyyyMMdd-HHmmss'
 $runRoot = Join-Path $env:USERPROFILE ".insighter\pilot_runs\$runId"
 $profile = Join-Path $runRoot 'profile'
 $out = Join-Path $runRoot 'output'
 New-Item -ItemType Directory -Force -Path $profile, $out | Out-Null
-icacls $runRoot /inheritance:r /grant:r "$($env:USERNAME):(OI)(CI)F"
+icacls $runRoot /inheritance:r /grant:r "$($env:USERNAME):(OI)(CI)F" /T /C
 ```
 
-Confirm the ACL and approved storage location before proceeding. Do not paste participant images or identifiers into chat.
+Confirm the ACL, available space, approved storage location, and the model folder before proceeding. Set the model-root value to the approved model folder without printing it:
+
+```powershell
+$modelRoot = 'C:\path\to\approved-model-folder'
+if (-not $modelRoot -or -not (Test-Path -LiteralPath $modelRoot -PathType Container)) {
+    throw 'The approved face model folder is unavailable.'
+}
+```
+
+Do not paste participant images or identifiers into chat. Do not point the evaluator at the repository, a production database, or an unapproved photo folder.
 
 ## Pilot layout check
 
-Set `$data` to the approved dataset root. It must not be the project repository, a drive root, or the output directory. Each person folder should contain only the consented pilot images required by the evaluation. The layout check does not authenticate anyone and does not change application settings.
+The approved pilot data folder is `C:\face_eval_data`. The layout check only checks the dataset layout; it does not authenticate anyone. Each participant folder must contain the consented images required by the evaluator. Keep the output separate from both the input folder and repository.
 
 ```powershell
-$data = 'C:\approved-pilot-data'
-Get-ChildItem Env: | Where-Object Name -like 'INSIGHTER_*' | Remove-Item
-$env:USERPROFILE = $profile
-$env:INSIGHTER_DB_PATH = Join-Path $runRoot 'throwaway.sqlite3'
-$env:INSIGHTER_PORT = '5067'
-$layoutCommand = "python scripts\face_eval.py --data `"$data`" --out `"$out\pilot-layout.json`" --check-layout"
+$data = 'C:\face_eval_data'
+$layoutCommand = "& '$facePython' scripts\face_eval.py --data '$data' --out '$out\pilot-layout.json' --check-layout"
 & 'C:\insighter_runlog\run.ps1' -Command $layoutCommand `
-    -DatabasePath $env:INSIGHTER_DB_PATH -Port 5067 -UserProfile $profile
+    -DatabasePath (Join-Path $runRoot 'throwaway.sqlite3') `
+    -Port 5067 -UserProfile $profile `
+    -ExtraEnv @{ INSIGHTER_FACE_MODEL_ROOT = $modelRoot }
 ```
 
-Use the repository's existing supported environment; do not install dependencies as part of the pilot run. Stop and report a missing dependency or failed layout check rather than bypassing it.
+Do not run against `C:\face_eval_data` unless its dataset and use have received partner approval. Stop and report a missing dependency or failed layout check; do not install dependencies or bypass a failure.
 
 ## Full evaluation
 
-Run only after the layout check passes and the partner has approved the exact image set and procedure. Use a fresh run folder for each attempt.
+Run only after the layout check passes and the partner has approved the exact image set, procedure, retention, and output location. Use a fresh run folder for each attempt.
 
 ```powershell
-$fullCommand = "python scripts\face_eval.py --data `"$data`" --out `"$out\pilot-metrics.json`""
+$fullCommand = "& '$facePython' scripts\face_eval.py --data '$data' --out '$out\pilot-metrics.json'"
 & 'C:\insighter_runlog\run.ps1' -Command $fullCommand `
-    -DatabasePath $env:INSIGHTER_DB_PATH -Port 5067 -UserProfile $profile
+    -DatabasePath (Join-Path $runRoot 'throwaway.sqlite3') `
+    -Port 5067 -UserProfile $profile `
+    -ExtraEnv @{ INSIGHTER_FACE_MODEL_ROOT = $modelRoot }
 ```
 
-The script evaluates the configured face recognizer offline; it does not log in to the desktop application or enroll a production user. Keep all generated reports in `$out`. Do not send raw images, templates, secrets, or participant labels back for review.
+The evaluator runs offline and reports aggregate metrics; it does not log in to the desktop application or enroll a production user. Keep all generated reports in the locked `$out` folder. Do not send raw images, templates, secrets, or participant labels back for review.
 
 ## What to paste back
 
-Paste only:
+Paste only the command's final success/failure line, sanitized aggregate run summary, elapsed time, aggregate metrics that contain no person/file/account/device identifiers, dependency versions, and any sanitized exception class/message. Confirm that the output stayed in the locked folder and whether approved cleanup completed.
 
-1. the command's final success/failure line and aggregate run summary;
-2. elapsed time and aggregate metrics from the generated report, after checking that no person, file, account, or device identifier is present;
-3. dependency versions and any sanitized exception type/message;
-4. whether the report remained inside the restricted run folder and whether cleanup completed.
-
-Do not paste image data, the full report if it contains labels, full environment output, database contents, or credentials. If uncertain whether a field identifies someone, omit it and ask the DPO.
+Never paste images, the full report if it contains labels, database contents, credentials/secrets, full environment output, or identifiable file names. If uncertain whether a field identifies someone, omit it and ask the DPO.
 
 ## Manual camera check
 
-This standalone PyQt dialog check captures frames in memory only and does not start the backend, open a database, save frames, or perform face matching. The isolated database path and port below are set in case the approved application camera flow is later tested; this standalone check does not consume them. Use a throwaway device and obtain consent before starting. Cancel if the camera preview includes anyone else.
+The manual application camera test is blocked until Phase 4 provides the face packages in the app environment and the partner approves the procedure. Do not run it now. Its separate prerequisites and result table are in [manual-camera-test-script.md](./manual-camera-test-script.md).
 
-Run from the repository root in an environment where the already-approved PyQt and OpenCV dependencies are present:
+## Generated-image command dry-run
 
-```powershell
-Get-ChildItem Env: | Where-Object Name -like 'INSIGHTER_*' | Remove-Item
-$env:USERPROFILE = $profile
-$env:INSIGHTER_DB_PATH = Join-Path $runRoot 'camera-throwaway.sqlite3'
-$env:INSIGHTER_PORT = '5068'
-@'
-from PyQt6.QtWidgets import QApplication
-from desktop_app.face_camera import OpenCVCamera
-from desktop_app.camera_capture_dialog import capture_camera_frames
+Before any pilot, validate the commands using generated images in a disposable folder, not `C:\face_eval_data`. Create a test layout with the evaluator's minimum number of synthetic image files per test identity, lock the output folder, and run the same layout/full command forms through the wrapper using that disposable data path. Do not use participant files, the real profile database, or production models for this dry-run. A missing model or no-face result is a validation failure to report, not a reason to change thresholds or install packages.
 
-app = QApplication([])
-camera = OpenCVCamera()
-try:
-    frames = capture_camera_frames(
-        camera,
-        ["Look at the camera", "Turn slightly left", "Turn slightly right"],
-    )
-    print(f"Captured {len(frames)} frames in memory; no files were written.")
-finally:
-    camera.close()
-'@ | python -
-```
-
-The dialog must be cancelled if consent is withdrawn or the wrong camera is selected. Confirm the final message reports three in-memory frames; do not add a save step. If a real backend-backed flow is later needed, obtain approval first, start it with a new throwaway database and port, and verify those exact paths before use.
+Dry-run evidence collected for this draft: the face venv generated two folders with six synthetic 64x64 PNGs each. Through the wrapper, the layout command returned `{"layout_errors":0,"people":2,"photos_per_person":{"max":6,"median":6.0,"min":6}}`. The full command was also invoked with a disposable empty model directory and returned the sanitized `{"errors":{"evaluation_error":1}}` with exit code 2. The approved model-root variable was unset and no model weights were available, so this does not validate recognizer output or metrics. No packages were installed and no real photo folder was accessed.

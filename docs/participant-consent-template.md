@@ -10,10 +10,14 @@ This is a working template, not legal advice. Before recruitment or collection, 
 - Partner DPO/contact for privacy questions: [name and contact]
 - Consent date: [date]
 - Planned deletion date: [date]
+- DPO-approved data-subject rights and process: [to be completed by partner DPO]
+- DPO-approved contact for rights requests and privacy complaints: [name, role, email/phone, postal address]
 
 ## Purpose and voluntary participation
 
 I have been told that this is a capstone prototype evaluation of face-authentication approaches. Participation is voluntary. I may decline any optional collection or withdraw by contacting the project contact above. The project will explain any practical effect of withdrawal before collection; no penalty will be imposed for declining.
+
+Participation is limited to adults aged 18 or older. [Partner DPO: confirm the eligibility rule and approved age-verification process.]
 
 ## What may be collected
 
@@ -28,7 +32,9 @@ The project will not collect an item unless the approved procedure requires it a
 
 ## Storage, access, and use
 
-The project will store approved pilot material only in the specifically designated, access-restricted project location. Access is limited to [roles/names]. The material will be used only for the capstone evaluation described above and will not be published or shared with another party in identifiable form. Reports will use aggregate results and exclude names, raw images, templates, and device identifiers.
+The project will store approved pilot material only in the specifically designated, access-restricted project location. Access is limited to [roles/names]. The material will be used only for the capstone evaluation described above. Aggregate evaluation results may be shared with an AI coding assistant to help review the prototype; raw images, derived templates/embeddings, participant names, and other direct identifiers will not be shared with that assistant. Reports will exclude names, raw images, templates, and device identifiers. [Partner DPO: confirm this disclosure, the sharing boundary, and any additional recipients before use.]
+
+Before participation, the partner DPO must complete the rights that apply, how they can be exercised, any applicable limits, and the response contact above. Do not recruit or collect data while these fields are incomplete.
 
 ## Retention and deletion
 
