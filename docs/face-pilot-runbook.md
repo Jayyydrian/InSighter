@@ -27,7 +27,9 @@ Get-ChildItem Env: | Where-Object Name -like 'INSIGHTER_*' | Remove-Item
 $env:USERPROFILE = $profile
 $env:INSIGHTER_DB_PATH = Join-Path $runRoot 'throwaway.sqlite3'
 $env:INSIGHTER_PORT = '5067'
-python scripts\face_eval.py --data $data --out (Join-Path $out 'pilot-layout.json') --check-layout
+$layoutCommand = "python scripts\face_eval.py --data `"$data`" --out `"$out\pilot-layout.json`" --check-layout"
+& 'C:\insighter_runlog\run.ps1' -Command $layoutCommand `
+    -DatabasePath $env:INSIGHTER_DB_PATH -Port 5067 -UserProfile $profile
 ```
 
 Use the repository's existing supported environment; do not install dependencies as part of the pilot run. Stop and report a missing dependency or failed layout check rather than bypassing it.
@@ -37,7 +39,9 @@ Use the repository's existing supported environment; do not install dependencies
 Run only after the layout check passes and the partner has approved the exact image set and procedure. Use a fresh run folder for each attempt.
 
 ```powershell
-python scripts\face_eval.py --data $data --out (Join-Path $out 'pilot-metrics.json')
+$fullCommand = "python scripts\face_eval.py --data `"$data`" --out `"$out\pilot-metrics.json`""
+& 'C:\insighter_runlog\run.ps1' -Command $fullCommand `
+    -DatabasePath $env:INSIGHTER_DB_PATH -Port 5067 -UserProfile $profile
 ```
 
 The script evaluates the configured face recognizer offline; it does not log in to the desktop application or enroll a production user. Keep all generated reports in `$out`. Do not send raw images, templates, secrets, or participant labels back for review.
@@ -46,7 +50,7 @@ The script evaluates the configured face recognizer offline; it does not log in 
 
 Paste only:
 
-1. the command's final success/failure line and aggregate test counts;
+1. the command's final success/failure line and aggregate run summary;
 2. elapsed time and aggregate metrics from the generated report, after checking that no person, file, account, or device identifier is present;
 3. dependency versions and any sanitized exception type/message;
 4. whether the report remained inside the restricted run folder and whether cleanup completed.
