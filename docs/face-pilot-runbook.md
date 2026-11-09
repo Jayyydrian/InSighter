@@ -23,14 +23,10 @@ Set `$data` to the approved dataset root. It must not be the project repository,
 
 ```powershell
 $data = 'C:\approved-pilot-data'
+Get-ChildItem Env: | Where-Object Name -like 'INSIGHTER_*' | Remove-Item
 $env:USERPROFILE = $profile
 $env:INSIGHTER_DB_PATH = Join-Path $runRoot 'throwaway.sqlite3'
 $env:INSIGHTER_PORT = '5067'
-Get-ChildItem Env: | Where-Object Name -like 'INSIGHTER_*' | ForEach-Object {
-    if ($_.Name -notin @('INSIGHTER_DB_PATH', 'INSIGHTER_PORT')) {
-        Remove-Item "Env:$($_.Name)"
-    }
-}
 python scripts\face_eval.py --data $data --out (Join-Path $out 'pilot-layout.json') --check-layout
 ```
 
@@ -64,10 +60,26 @@ This standalone PyQt dialog check captures frames in memory only and does not st
 Run from the repository root in an environment where the already-approved PyQt and OpenCV dependencies are present:
 
 ```powershell
+Get-ChildItem Env: | Where-Object Name -like 'INSIGHTER_*' | Remove-Item
 $env:USERPROFILE = $profile
 $env:INSIGHTER_DB_PATH = Join-Path $runRoot 'camera-throwaway.sqlite3'
 $env:INSIGHTER_PORT = '5068'
-python -c "from PyQt6.QtWidgets import QApplication; from desktop_app.face_camera import OpenCVCamera; from desktop_app.camera_capture_dialog import capture_camera_frames; app = QApplication([]); camera = OpenCVCamera(); frames = capture_camera_frames(camera, ['Look at the camera', 'Turn slightly left', 'Turn slightly right']); camera.close(); print(f'Captured {len(frames)} frames in memory; no files were written.')"
+@'
+from PyQt6.QtWidgets import QApplication
+from desktop_app.face_camera import OpenCVCamera
+from desktop_app.camera_capture_dialog import capture_camera_frames
+
+app = QApplication([])
+camera = OpenCVCamera()
+try:
+    frames = capture_camera_frames(
+        camera,
+        ["Look at the camera", "Turn slightly left", "Turn slightly right"],
+    )
+    print(f"Captured {len(frames)} frames in memory; no files were written.")
+finally:
+    camera.close()
+'@ | python -
 ```
 
 The dialog must be cancelled if consent is withdrawn or the wrong camera is selected. Confirm the final message reports three in-memory frames; do not add a save step. If a real backend-backed flow is later needed, obtain approval first, start it with a new throwaway database and port, and verify those exact paths before use.
