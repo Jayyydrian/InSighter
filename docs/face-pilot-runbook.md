@@ -31,6 +31,8 @@ Do not paste participant images or identifiers into chat. Do not point the evalu
 
 The approved pilot data folder is `C:\face_eval_data`. The layout check only checks the dataset layout; it does not authenticate anyone. Each participant folder must contain the consented images required by the evaluator. Keep the output separate from both the input folder and repository.
 
+Run these commands from a project checkout that contains `scripts/face_eval.py`; this documentation-only branch does not include the evaluator script.
+
 ```powershell
 $data = 'C:\face_eval_data'
 $layoutCommand = "& '$facePython' scripts\face_eval.py --data '$data' --out '$out\pilot-layout.json' --check-layout"
