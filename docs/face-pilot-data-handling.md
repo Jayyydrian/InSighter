@@ -7,7 +7,7 @@ This checklist is a draft for a capstone pilot, not legal advice. Obtain the par
 - [ ] Written partner and DPO approval covers the pilot purpose, data items, access, retention, deletion, and withdrawal.
 - [ ] The participant has received the consent notice and has affirmatively agreed before any capture.
 - [ ] The pilot uses only the minimum number of participants, frames, and derived values needed for the approved evaluation.
-- [ ] Face-login remains disabled in the application; do not set or alter a recognition threshold for the pilot.
+- [ ] Keep face-login disabled and the configured threshold unchanged except during a separately approved Phase 4 manual test using a throwaway environment; its test-only threshold is not a recommendation.
 - [ ] A designated non-root output folder has been created and access restricted to the approved project staff.
 - [ ] A throwaway database path and unused test port are selected for any application-backed camera test. Never use a real account database.
 - [ ] The exact scripts, dependency availability, device, and procedure have been reviewed without opening or reusing an existing photo folder.
