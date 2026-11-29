@@ -116,6 +116,29 @@ class AuthSecurityTest(unittest.TestCase):
         self.assertEqual(replay_client.get("/api/whoami").status_code, 302)
         self.assertEqual(client.get("/api/whoami").status_code, 302)
 
+    def test_secret_key_rotation_does_not_invalidate_database_sessions(self):
+        from app import app
+
+        client = app.test_client()
+        csrf = client.get("/api/csrf-token").get_json()["csrf_token"]
+        response = client.post(
+            "/login",
+            data={
+                "username": "audit-admin",
+                "password": "a-long-test-password-123",
+                "_csrf_token": csrf,
+            },
+        )
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(client.get("/api/whoami").status_code, 200)
+
+        original_secret_key = app.secret_key
+        try:
+            app.secret_key = "rotated-test-signing-key"
+            self.assertEqual(client.get("/api/whoami").status_code, 200)
+        finally:
+            app.secret_key = original_secret_key
+
     def test_external_next_redirect_is_rejected(self):
         from app import app
 
