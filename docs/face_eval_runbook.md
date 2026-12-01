@@ -35,6 +35,9 @@ outside the repository. The model directory must also be outside the
 repository. The output must be outside both the repository and data directory.
 An existing output file is preserved unless `--overwrite` is explicitly given.
 Failure reports never replace an existing file.
+Failures report category codes only, such as `too_few_people`,
+`model_load_failed`, or `file_or_runtime_io`; exception messages and paths are
+not emitted. `no_face_detected` counts remain separated by model.
 
 Set the model-root variable only in the evaluation process environment:
 
