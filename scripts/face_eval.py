@@ -56,6 +56,10 @@ class NetworkAccessBlocked(RuntimeError):
     """Raised when any code attempts to create a network socket."""
 
 
+class ModelLoadFailure(RuntimeError):
+    """Raised when a recognizer cannot be initialized."""
+
+
 class _SafeArgumentParser(argparse.ArgumentParser):
     def error(self, _message: str) -> None:
         _write_failure(None, "invalid_arguments")
@@ -608,6 +612,8 @@ def _read_group_map(
 def _classify_exception(exc: BaseException) -> str:
     if isinstance(exc, NetworkAccessBlocked):
         return "network_attempt"
+    if isinstance(exc, ModelLoadFailure):
+        return "model_load_failed"
     if isinstance(exc, MemoryError):
         return "memory_limit"
     if isinstance(exc, (PermissionError, OSError)):
@@ -615,6 +621,19 @@ def _classify_exception(exc: BaseException) -> str:
     if isinstance(exc, (ValueError, TypeError)):
         return "invalid_input"
     return "evaluation_error"
+
+
+def _load_model(
+    model_factory: Callable[..., Any],
+    model_root: Path,
+    provider: str,
+) -> Any:
+    try:
+        return model_factory(model_root, providers=(provider,))
+    except NetworkAccessBlocked:
+        raise
+    except Exception as exc:
+        raise ModelLoadFailure from exc
 
 
 def _write_failure(
@@ -1738,6 +1757,8 @@ def _run(args: argparse.Namespace) -> tuple[Path, dict[str, Any]]:
         data_root,
         getattr(args, "min_people", MIN_EVALUATION_PARTICIPANTS),
     )
+    if len(people_dirs) < getattr(args, "min_people", MIN_EVALUATION_PARTICIPANTS):
+        raise ValueError("too_few_people")
     if layout_errors:
         raise ValueError("invalid_layout")
     calibration_fraction = _calibration_fraction(args, len(people_dirs))
@@ -1790,15 +1811,17 @@ def _run(args: argparse.Namespace) -> tuple[Path, dict[str, Any]]:
     model_load_seconds: dict[str, float] = {}
     model_objects: dict[str, Any] = {}
     start = time.perf_counter()
-    model_objects["buffalo_l"] = InsightFaceBuffaloRecognizer(
+    model_objects["buffalo_l"] = _load_model(
+        InsightFaceBuffaloRecognizer,
         model_root,
-        providers=(CPU_PROVIDER,),
+        CPU_PROVIDER,
     )
     model_load_seconds["buffalo_l"] = time.perf_counter() - start
     start = time.perf_counter()
-    model_objects["auraface_yunet"] = AuraFaceYuNetRecognizer(
+    model_objects["auraface_yunet"] = _load_model(
+        AuraFaceYuNetRecognizer,
         model_root,
-        providers=(CPU_PROVIDER,),
+        CPU_PROVIDER,
     )
     model_load_seconds["auraface_yunet"] = time.perf_counter() - start
 
@@ -2273,6 +2296,8 @@ def _validate_split_only(
         data_root,
         args.min_people,
     )
+    if len(people_dirs) < args.min_people:
+        raise ValueError("too_few_people")
     if layout_errors:
         raise ValueError("invalid_layout")
     calibration_fraction = _calibration_fraction(args, len(people_dirs))
@@ -2497,6 +2522,7 @@ def main(argv: list[str] | None = None) -> int:
                 "insufficient_images_after_duplicate_grouping",
                 "duplicate_group_crosses_session_split",
                 "invalid_split_image",
+                "too_few_people",
             }:
                 category = str(exc)
             _write_failure(output, category, arguments.data.expanduser().resolve())
@@ -2558,6 +2584,7 @@ def main(argv: list[str] | None = None) -> int:
             "insufficient_identity_disjoint_calibration_cohort",
             "model_root_inside_repository",
             "invalid_group_map",
+            "too_few_people",
             "invalid_layout",
             "session_manifest_required",
             "invalid_session_manifest_location",

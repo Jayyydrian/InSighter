@@ -66,6 +66,37 @@ class FaceEvaluationSafetyTests(unittest.TestCase):
                 Path("C:/results.json"),
             )
 
+    def test_too_few_people_is_reported_without_identifiers(self):
+        import json
+
+        with tempfile.TemporaryDirectory(prefix="face-eval-small-cohort-") as directory:
+            root = Path(directory)
+            data = root / "data"
+            data.mkdir()
+            (data / "private-participant").mkdir()
+            output = root / "result.json"
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                result = face_eval.main(
+                    [
+                        "--data",
+                        str(data),
+                        "--out",
+                        str(output),
+                        "--seed",
+                        "7",
+                        "--min-people",
+                        "2",
+                    ]
+                )
+
+            self.assertEqual(result, 2)
+            self.assertEqual(
+                json.loads(output.read_text(encoding="utf-8")),
+                {"errors": {"too_few_people": 1}},
+            )
+            self.assertNotIn("private-participant", stderr.getvalue())
+
     def test_cli_rejects_result_file_at_drive_root_without_writing_there(self):
         with tempfile.TemporaryDirectory(prefix="face-eval-root-") as directory:
             data = Path(directory) / "data"
@@ -299,6 +330,30 @@ class FaceEvaluationHardeningTests(unittest.TestCase):
     def test_model_root_inside_repository_is_rejected(self):
         with self.assertRaisesRegex(ValueError, "model_root_inside_repository"):
             face_eval.validate_model_root(face_eval.REPO_ROOT / "models")
+
+    def test_model_load_failure_is_classified_without_exposing_details(self):
+        def fail_loading(*_args, **_kwargs):
+            raise OSError("private model path")
+
+        with self.assertRaises(face_eval.ModelLoadFailure) as raised:
+            face_eval._load_model(
+                fail_loading,
+                Path("C:/private/models"),
+                "CPUExecutionProvider",
+            )
+
+        self.assertEqual(
+            face_eval._classify_exception(raised.exception),
+            "model_load_failed",
+        )
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            face_eval._write_failure(
+                None,
+                face_eval._classify_exception(raised.exception),
+            )
+        self.assertEqual(stderr.getvalue(), '{"errors":{"model_load_failed":1}}\n')
+        self.assertNotIn("private", stderr.getvalue())
 
     def test_synthetic_timing_is_disabled_by_default(self):
         parser = face_eval._build_argument_parser()
