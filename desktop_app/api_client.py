@@ -17,6 +17,15 @@ from desktop_app.server_launcher import BASE_URL
 
 logger = logging.getLogger(__name__)
 
+FACE_REQUEST_PATHS = frozenset(
+    {
+        "/api/face/challenge",
+        "/api/face/login",
+        "/api/face/enroll",
+        "/api/face/template",
+    }
+)
+
 
 class ApiError(Exception):
     def __init__(self, status_code, message):
@@ -54,9 +63,14 @@ class ApiClient:
         )
         timeout = kwargs.pop("timeout", None)
         if timeout is None:
+            read_timeout = float(os.environ.get("INSIGHTER_API_READ_TIMEOUT", "5"))
+            if path in FACE_REQUEST_PATHS:
+                read_timeout = float(
+                    os.environ.get("INSIGHTER_API_FACE_READ_TIMEOUT", "20")
+                )
             timeout = (
                 float(os.environ.get("INSIGHTER_API_CONNECT_TIMEOUT", "3")),
-                float(os.environ.get("INSIGHTER_API_READ_TIMEOUT", "5")),
+                read_timeout,
             )
         try:
             response = self.session.request(
