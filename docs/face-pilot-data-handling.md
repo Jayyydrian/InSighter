@@ -28,6 +28,20 @@ $fullCommand = "& '$facePython' scripts\face_eval.py --data '$data' --out '$resu
 
 Invoke each command with `C:\insighter_runlog\run.ps1`, a disposable `INSIGHTER_DB_PATH`, `INSIGHTER_PORT`, and `USERPROFILE`; pass `INSIGHTER_FACE_MODEL_ROOT` only for the full run. `--check-plan` checks the seed, manifest, counts, headers, and group map without loading a model. Keep the sessions manifest and group map outside the data folder.
 
+## Interpretation limits
+
+The sample-size table in the runbook is arithmetic based on the evaluator's
+actual session split and generated probe count. It is not a recruitment target
+or a power analysis. Pair scores reuse participants, templates, photos, and
+sessions, so a `3/n` value computed from held-out pair counts is not an
+independent-trial FAR bound. A synthetic-data check validates the CLI and
+split only; it cannot establish recognition accuracy, liveness, demographic
+performance, or a production threshold. A defensible pilot needs a
+prespecified protocol, a held-out identity cohort never used for tuning, and
+uncertainty analysis at participant/session level. The group minimum of five
+is a disclosure safeguard, not statistical power. Do not recruit until the
+partner's written answers, consent materials, and DPO review are complete.
+
 ## During collection
 
 - [ ] Confirm consent again immediately before capture; stop on request or discomfort.

@@ -25,6 +25,8 @@ No real-photo capture or real-face camera test may begin until written partner a
 
 The evaluation requires at least 10 participants for an 80/20 split or 20 for an identity-disjoint 50/50 split, at least six photos per participant, and at least two capture sessions per participant. The split also requires at least four template-session images and one separate probe-session image; a balanced generated-data dry-run should use ten images per participant, five per session. The operator records the anonymous session label at capture time. Session manifests and optional group maps are stored outside the photo folder; group labels must be anonymous categories, not names or participant codes.
 
+The evaluator's sample-size table describes pair-count arithmetic only. Pair scores reuse participants and photos, so those counts do not represent independent people or independent trials and cannot establish a population false-accept rate. Generated-data checks validate the procedure, not recognition accuracy, liveness, demographic performance, or a production threshold. [Partner DPO: explain the approved limits of interpretation and any additional participant-facing disclosures before recruitment.]
+
 Generated-data command examples (not authorization to run on real data):
 
 ```powershell
