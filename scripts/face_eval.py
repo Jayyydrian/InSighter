@@ -36,7 +36,7 @@ MIN_EVALUATION_PARTICIPANTS = 10
 MIN_IDENTITY_DISJOINT_CALIBRATION_PARTICIPANTS = 20
 CALIBRATION_PARTICIPANT_FRACTION = 0.8
 IDENTITY_DISJOINT_CALIBRATION_FRACTION = 0.5
-NEAR_DUPLICATE_HAMMING_DISTANCE = 4
+NEAR_DUPLICATE_HAMMING_DISTANCE = 12
 CLUSTER_BOOTSTRAP_REPLICATES = 500
 MIN_GROUP_SIZE = 5
 FACE_MODEL_ROOT_ENV = "INSIGHTER_FACE_MODEL_ROOT"
@@ -298,8 +298,12 @@ def _hamming_distance(left: int, right: int) -> int:
 
 def _perceptual_hash(image: Any, cv2: Any, np: Any) -> int:
     gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
-    resized = cv2.resize(gray, (17, 16), interpolation=cv2.INTER_AREA)
-    bits = np.asarray(resized[:, 1:] >= resized[:, :-1]).reshape(-1)
+    resized = cv2.resize(gray, (32, 32), interpolation=cv2.INTER_AREA)
+    coefficients = np.asarray(cv2.dct(resized.astype(np.float32)))[:16, :16]
+    flattened = coefficients.reshape(-1)
+    median = np.median(flattened[1:])
+    bits = flattened > median
+    bits[0] = False
     return sum(int(bit) << index for index, bit in enumerate(bits))
 
 
@@ -466,18 +470,23 @@ def _build_split_plan(
             errors["insufficient_separated_sessions"] += 1
             continue
 
-        components.sort(
-            key=lambda component: hashlib.sha256(
-                f"session-split:{seed}:{participant}:"
+        def probe_component_key(component: set[str]) -> tuple[int, bytes]:
+            image_count = sum(
+                set(image["source_sessions"]).issubset(component)
+                for image in representatives
+            )
+            tie_breaker = hashlib.sha256(
+                f"session-probe:{seed}:{participant}:"
                 f"{'|'.join(sorted(component))}".encode("utf-8")
             ).digest()
-        )
+            return image_count, tie_breaker
+
+        probe_component = min(components, key=probe_component_key)
         component_for_session = {
             session: component_index
             for component_index, component in enumerate(components)
             for session in component
         }
-        probe_component = components[-1]
         template_images = [
             image
             for image in representatives
@@ -1511,7 +1520,7 @@ def _protocol_descriptions(calibration_fraction: float) -> dict[str, str]:
         "split": (
             "A seeded participant-level cohort split is identity-disjoint. "
             "Within each participant and cohort, exact-byte duplicates and "
-            "16x16 difference-hash near-duplicates are grouped; template and "
+            "16x16 DCT perceptual-hash near-duplicates are grouped; template and "
             "probe images are assigned by capture-session components."
         ),
         "template_selection": (
@@ -2138,12 +2147,12 @@ def _run(args: argparse.Namespace) -> tuple[Path, dict[str, Any]]:
                 "cross_participant_duplicate"
             ],
             "near_duplicate_method": (
-                "16x16 horizontal difference hash, Hamming distance <= 4; "
+                "16x16 DCT perceptual hash, Hamming distance <= 12; "
                 "cross-participant near-duplicate images are excluded."
             ),
             "session_allocation": (
-                "Near-duplicate-linked sessions are kept together; each participant "
-                "has separate template and probe session components."
+                "The smallest session component is the probe; seeded ties are "
+                "deterministic, and near-duplicate-linked sessions stay together."
             ),
             "participant_allocation": _protocol_descriptions(
                 split_summary["calibration_fraction"]
@@ -2466,11 +2475,11 @@ def _validate_split_only(
             "calibration_fraction": split_summary["calibration_fraction"],
             **_protocol_descriptions(calibration_fraction),
             "session_allocation": (
-                "Capture sessions and near-duplicate-linked sessions remain "
-                "within template or probe partition."
+                "The smallest session component is the probe; seeded ties are "
+                "deterministic, and near-duplicate-linked sessions stay together."
             ),
             "near_duplicate_method": (
-                "16x16 horizontal difference hash, Hamming distance <= 4; "
+                "16x16 DCT perceptual hash, Hamming distance <= 12; "
                 "cross-participant near-duplicate images are excluded."
             ),
         },

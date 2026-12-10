@@ -1,3 +1,4 @@
+import ast
 import contextlib
 from collections import Counter
 import io
@@ -12,6 +13,371 @@ from pathlib import Path
 from unittest.mock import patch
 
 from scripts import face_eval
+
+
+_FACE_EVAL_ALLOWED_SIDE_EFFECT_CALLS = {
+    "Path.mkdir",
+    "Path.open",
+    "file.write",
+    "os.close",
+    "os.dup",
+    "os.dup2",
+    "os.environ.get",
+    "os.environ.setdefault",
+    "os.open",
+    "print",
+    "contextlib.redirect_stderr",
+    "contextlib.redirect_stdout",
+    "logging.disable",
+    "warnings.catch_warnings",
+    "warnings.simplefilter",
+}
+
+
+def _qualified_call_name(node, aliases):
+    if isinstance(node, ast.Attribute):
+        prefix = _qualified_call_name(node.value, aliases)
+        return f"{prefix}.{node.attr}" if prefix else node.attr
+    if isinstance(node, ast.Name):
+        return aliases.get(node.id, node.id)
+    return ""
+
+
+def _face_eval_side_effect_violations(source):
+    sensitive_modules = {
+        "aiohttp",
+        "contextlib",
+        "ftplib",
+        "http",
+        "httpx",
+        "logging",
+        "os",
+        "pickle",
+        "requests",
+        "shutil",
+        "smtplib",
+        "socket",
+        "subprocess",
+        "tempfile",
+        "urllib",
+        "warnings",
+        "websocket",
+    }
+    sensitive_functions = {
+        "__import__",
+        "close",
+        "create_connection",
+        "create_server",
+        "dump",
+        "dup",
+        "dup2",
+        "eval",
+        "exec",
+        "getaddrinfo",
+        "imwrite",
+        "mkdir",
+        "mkdtemp",
+        "mkstemp",
+        "NamedTemporaryFile",
+        "open",
+        "Popen",
+        "print",
+        "redirect_stderr",
+        "redirect_stdout",
+        "remove",
+        "rename",
+        "replace",
+        "rmdir",
+        "rmtree",
+        "run",
+        "socket",
+        "socketpair",
+        "system",
+        "TemporaryDirectory",
+        "TemporaryFile",
+        "touch",
+        "unlink",
+        "write",
+        "write_bytes",
+        "write_text",
+    }
+    tree = ast.parse(source)
+    aliases = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for imported in node.names:
+                aliases[imported.asname or imported.name.split(".")[0]] = (
+                    imported.name
+                )
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            for imported in node.names:
+                aliases[imported.asname or imported.name] = (
+                    f"{node.module}.{imported.name}"
+                )
+
+    violations = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        name = _qualified_call_name(node.func, aliases)
+        root = name.split(".", 1)[0]
+        leaf = name.rsplit(".", 1)[-1]
+        if root not in sensitive_modules and leaf not in sensitive_functions:
+            continue
+        if leaf in {"open", "mkdir"} and root not in {"os", "tempfile"}:
+            name = f"Path.{leaf}"
+        elif leaf == "write":
+            name = "file.write"
+        if name not in _FACE_EVAL_ALLOWED_SIDE_EFFECT_CALLS:
+            violations.append(f"{node.lineno}:{name}")
+    return violations
+
+
+def _assert_face_eval_side_effects_allowed(source):
+    violations = _face_eval_side_effect_violations(source)
+    if violations:
+        raise AssertionError(
+            "Unapproved face evaluator side-effect call(s): "
+            + ", ".join(violations)
+        )
+
+
+def _assert_no_canary_leaks(output, canaries):
+    leaked = [canary for canary in canaries if canary in output]
+    if leaked:
+        raise AssertionError("Canary marker leaked into evaluator output.")
+
+
+class FaceEvaluationAuditTests(unittest.TestCase):
+    def test_ast_side_effect_audit_accepts_only_named_allowlist_calls(self):
+        source = Path(face_eval.__file__).read_text(encoding="utf-8")
+        _assert_face_eval_side_effects_allowed(source)
+
+    def test_ast_side_effect_audit_fails_when_forbidden_call_is_added(self):
+        source = Path(face_eval.__file__).read_text(encoding="utf-8")
+        mutant = source + "\nimport os\nos.system('forbidden')\n"
+
+        with self.assertRaisesRegex(
+            AssertionError,
+            r"Unapproved face evaluator side-effect call\(s\): .*os\.system",
+        ):
+            _assert_face_eval_side_effects_allowed(mutant)
+
+    def test_canary_assertion_rejects_an_injected_leak(self):
+        with self.assertRaisesRegex(AssertionError, "Canary marker leaked"):
+            _assert_no_canary_leaks(
+                "status=complete CANARY_FOLDER_PARTICIPANT_00",
+                ["CANARY_FOLDER_PARTICIPANT_"],
+            )
+
+    def test_cli_canary_run_changes_only_output_and_sanitizes_all_paths(self):
+        import hashlib
+        import os
+        import random
+        import struct
+        import zlib
+
+        def png_chunk(kind, data):
+            return (
+                struct.pack(">I", len(data))
+                + kind
+                + data
+                + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF)
+            )
+
+        def generated_png(seed):
+            generator = random.Random(seed)
+            rows = []
+            for _ in range(16):
+                rows.append(b"\x00" + bytes(generator.randrange(256) for _ in range(48)))
+            header = struct.pack(">IIBBBBB", 16, 16, 8, 2, 0, 0, 0)
+            return (
+                b"\x89PNG\r\n\x1a\n"
+                + png_chunk(b"IHDR", header)
+                + png_chunk(b"IDAT", zlib.compress(b"".join(rows)))
+                + png_chunk(b"IEND", b"")
+            )
+
+        def snapshot(root):
+            return {
+                path.relative_to(root).as_posix(): hashlib.sha256(
+                    path.read_bytes()
+                ).hexdigest()
+                for path in root.rglob("*")
+                if path.is_file() and not path.is_symlink()
+            }
+
+        with tempfile.TemporaryDirectory(prefix="face-eval-canary-") as directory:
+            root = Path(directory)
+            data = root / "synthetic-data"
+            workdir = root / "cwd"
+            temporary = root / "temp"
+            profile = root / "profile"
+            for folder in (data, workdir, temporary, profile):
+                folder.mkdir()
+            (profile / "AppData" / "Local").mkdir(parents=True)
+            (profile / "AppData" / "Roaming").mkdir(parents=True)
+
+            sessions = {}
+            groups = {}
+            canaries = [
+                "CANARY_FOLDER_PARTICIPANT_",
+                "CANARY_FILENAME_CAPTURE_",
+                "CANARY_GROUP_LABEL_",
+                "CANARY_SESSION_LABEL_",
+                "CANARY_NETWORK_HOST",
+            ]
+            for participant_index in range(10):
+                participant = f"CANARY_FOLDER_PARTICIPANT_{participant_index:02}"
+                participant_dir = data / participant
+                participant_dir.mkdir()
+                sessions[participant] = {}
+                groups[participant] = (
+                    f"CANARY_GROUP_LABEL_{participant_index // 5}"
+                )
+                for image_index in range(10):
+                    filename = f"CANARY_FILENAME_CAPTURE_{image_index:02}.png"
+                    (participant_dir / filename).write_bytes(
+                        generated_png(participant_index * 100 + image_index)
+                    )
+                    sessions[participant][filename] = (
+                        f"CANARY_SESSION_LABEL_{image_index // 2}"
+                    )
+
+            session_file = root / "sessions.json"
+            group_file = root / "groups.json"
+            invalid_group_file = root / "invalid-groups.json"
+            session_file.write_text(json.dumps(sessions), encoding="utf-8")
+            group_file.write_text(json.dumps(groups), encoding="utf-8")
+            invalid_group_file.write_text(
+                json.dumps(
+                    {
+                        "CANARY_FOLDER_PARTICIPANT_UNKNOWN":
+                            "CANARY_GROUP_LABEL_INVALID"
+                    }
+                ),
+                encoding="utf-8",
+            )
+            output = root / "result.json"
+
+            child_env = os.environ.copy()
+            child_env["USERPROFILE"] = str(profile)
+            child_env["LOCALAPPDATA"] = str(profile / "AppData" / "Local")
+            child_env["APPDATA"] = str(profile / "AppData" / "Roaming")
+            child_env["TEMP"] = str(temporary)
+            child_env["TMP"] = str(temporary)
+            child_env["PYTHONDONTWRITEBYTECODE"] = "1"
+            child_env["PYTHONPATH"] = str(face_eval.REPO_ROOT)
+            script = str(Path(face_eval.__file__).resolve())
+
+            before = snapshot(root)
+            success = subprocess.run(
+                [
+                    sys.executable,
+                    script,
+                    "--data",
+                    str(data),
+                    "--out",
+                    str(output),
+                    "--groups",
+                    str(group_file),
+                    "--sessions",
+                    str(session_file),
+                    "--seed",
+                    "2026",
+                    "--validate-split",
+                ],
+                cwd=workdir,
+                env=child_env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            after_success = snapshot(root)
+
+            failed = subprocess.run(
+                [
+                    sys.executable,
+                    script,
+                    "--data",
+                    str(data),
+                    "--groups",
+                    str(invalid_group_file),
+                    "--sessions",
+                    str(session_file),
+                    "--seed",
+                    "2026",
+                    "--check-plan",
+                ],
+                cwd=workdir,
+                env=child_env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+
+            network_args = [
+                "--data",
+                str(data),
+                "--groups",
+                str(group_file),
+                "--sessions",
+                str(session_file),
+                "--seed",
+                "2026",
+                "--check-plan",
+            ]
+            network_code = (
+                "import socket\n"
+                "from scripts import face_eval\n"
+                "face_eval._check_plan = lambda _args: socket.getaddrinfo("
+                + repr(canaries[-1])
+                + ", 443)\n"
+                "raise SystemExit(face_eval.main("
+                + repr(network_args)
+                + "))\n"
+            )
+            network = subprocess.run(
+                [sys.executable, "-c", network_code],
+                cwd=workdir,
+                env=child_env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            after_all = snapshot(root)
+
+            output_json = output.read_text(encoding="utf-8")
+            all_cli_output = (
+                success.stdout
+                + success.stderr
+                + failed.stdout
+                + failed.stderr
+                + network.stdout
+                + network.stderr
+                + output_json
+            )
+            self.assertEqual(success.returncode, 0, success.stderr)
+            self.assertIn('"status": "split_validated"', success.stdout)
+            self.assertEqual(failed.returncode, 2)
+            self.assertIn('"invalid_group_map":1', failed.stderr)
+            self.assertEqual(network.returncode, 2)
+            self.assertEqual(network.stdout, "")
+            self.assertIn('"network_attempt":1', network.stderr)
+            self.assertEqual(
+                set(after_success) - set(before),
+                {output.relative_to(root).as_posix()},
+            )
+            self.assertEqual(
+                {
+                    path: digest
+                    for path, digest in after_success.items()
+                    if path != output.relative_to(root).as_posix()
+                },
+                before,
+            )
+            self.assertEqual(after_all, after_success)
+            _assert_no_canary_leaks(all_cli_output, canaries)
 
 
 class FaceEvaluationSafetyTests(unittest.TestCase):
@@ -765,6 +1131,47 @@ class FaceEvaluationInputTests(unittest.TestCase):
                 1,
             )
 
+    def test_smallest_session_is_the_probe_component(self):
+        import hashlib
+
+        source = {}
+        for person_index in range(10):
+            participant = f"participant-{person_index:02}"
+            source[participant] = [
+                {
+                    "filename": f"image-{image_index}.png",
+                    "content_hash": f"{participant}-{image_index}",
+                    "perceptual_hash": int.from_bytes(
+                        hashlib.sha256(
+                            f"{participant}-{image_index}".encode("utf-8")
+                        ).digest(),
+                        "big",
+                    ),
+                    "session": (
+                        f"{participant}-session-0"
+                        if image_index < 4
+                        else f"{participant}-session-1"
+                    ),
+                }
+                for image_index in range(6)
+            ]
+
+        plan, _ = face_eval._build_split_plan(source, 9281)
+
+        for records in plan.values():
+            probe_images = [
+                record
+                for record in records.values()
+                if record["split"].endswith("_probe")
+            ]
+            template_images = [
+                record
+                for record in records.values()
+                if record["split"].endswith("_template")
+            ]
+            self.assertEqual(len(probe_images), 2)
+            self.assertEqual(len(template_images), 4)
+
     def test_near_duplicate_groups_do_not_cross_session_splits(self):
         source = self.synthetic_participant_images()
         first = source["participant-00"][0]
@@ -851,7 +1258,87 @@ class FaceEvaluationInputTests(unittest.TestCase):
         )
         self.assertEqual(counts["participants_after_exclusion"], 10)
 
-    def test_perceptual_hash_is_deterministic_16_by_16_difference_hash(self):
+    def test_dct_hash_groups_a_generated_burst_not_shared_room_identities(self):
+        import cv2
+        import numpy as np
+
+        background = np.full((128, 128, 3), 205, dtype=np.uint8)
+        cv2.rectangle(background, (8, 8), (120, 60), (185, 190, 195), -1)
+
+        def generated_face(identity, brightness=1.0, noise=0.0):
+            image = background.copy()
+            width = 34 if identity == 0 else 47
+            eye_gap = 17 if identity == 0 else 27
+            cv2.ellipse(
+                image,
+                (64, 68),
+                (width, 47),
+                identity * 2,
+                0,
+                360,
+                (184, 194, 201),
+                -1,
+                cv2.LINE_AA,
+            )
+            for eye_x in (64 - eye_gap, 64 + eye_gap):
+                cv2.ellipse(
+                    image,
+                    (eye_x, 58 + identity * 4),
+                    (5, 3),
+                    0,
+                    0,
+                    360,
+                    (45, 48, 50),
+                    -1,
+                    cv2.LINE_AA,
+                )
+            cv2.line(
+                image,
+                (64, 62),
+                (60 + identity * 3, 80),
+                (90, 95, 98),
+                3,
+                cv2.LINE_AA,
+            )
+            cv2.ellipse(
+                image,
+                (64, 94),
+                (11 + identity * 5, 4),
+                0,
+                0,
+                180,
+                (70, 55, 56),
+                3,
+                cv2.LINE_AA,
+            )
+            generated_noise = np.random.default_rng(2026 + identity).normal(
+                0,
+                noise,
+                image.shape,
+            )
+            return np.clip(
+                image.astype(np.float32) * brightness + generated_noise,
+                0,
+                255,
+            ).astype(np.uint8)
+
+        burst_frame = generated_face(0)
+        burst_frame_variant = generated_face(0, brightness=1.01, noise=0.5)
+        other_identity = generated_face(1, brightness=1.01, noise=0.5)
+        burst_hash = face_eval._perceptual_hash(burst_frame, cv2, np)
+        variant_hash = face_eval._perceptual_hash(burst_frame_variant, cv2, np)
+        other_hash = face_eval._perceptual_hash(other_identity, cv2, np)
+
+        self.assertLessEqual(
+            face_eval._hamming_distance(burst_hash, variant_hash),
+            face_eval.NEAR_DUPLICATE_HAMMING_DISTANCE,
+        )
+        self.assertGreater(
+            face_eval._hamming_distance(burst_hash, other_hash),
+            face_eval.NEAR_DUPLICATE_HAMMING_DISTANCE,
+        )
+
+    def test_perceptual_hash_is_deterministic_16_by_16_dct_hash(self):
         import numpy as np
 
         class Cv2Stub:
@@ -866,17 +1353,20 @@ class FaceEvaluationInputTests(unittest.TestCase):
             def resize(image, _size, interpolation):
                 if interpolation != Cv2Stub.INTER_AREA:
                     raise AssertionError("unexpected interpolation")
-                return np.arange(272, dtype=np.float32).reshape(16, 17)
+                return np.arange(1024, dtype=np.float32).reshape(32, 32)
+
+            @staticmethod
+            def dct(image):
+                return image
 
         image = np.zeros((4, 4, 3), dtype=np.uint8)
         actual = face_eval._perceptual_hash(image, Cv2Stub, np)
-        expected = sum(
-            int(value) << index
-            for index, value in enumerate(
-                (np.arange(272, dtype=np.float32).reshape(16, 17)[:, 1:]
-                 >= np.arange(272, dtype=np.float32).reshape(16, 17)[:, :-1]).reshape(-1)
-            )
-        )
+        coefficients = np.arange(1024, dtype=np.float32).reshape(32, 32)[:16, :16]
+        flattened = coefficients.reshape(-1)
+        median = np.median(flattened[1:])
+        bits = flattened > median
+        bits[0] = False
+        expected = sum(int(value) << index for index, value in enumerate(bits))
         self.assertEqual(actual, expected)
         self.assertEqual(
             face_eval._hamming_distance(
