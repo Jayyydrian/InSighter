@@ -7,7 +7,7 @@ This is a draft for an approved capstone pilot only, not authorization to collec
 Use the face-evaluation environment and a locked folder below the operator's profile. Never use a drive root for input or output. The example creates folders but does not change the live shell's `USERPROFILE`; pass the disposable profile to the wrapper. Do not clear inherited environment variables that the evaluator needs. The wrapper clears child `INSIGHTER_*` variables, so pass every required one explicitly with `-ExtraEnv`.
 
 ```powershell
-$facePython = 'C:\Users\63961\face_poc_env\Scripts\python.exe'
+$facePython = 'C:\Users\63961\face_integration_env_v2\Scripts\python.exe'
 $runId = Get-Date -Format 'yyyyMMdd-HHmmss'
 $runRoot = Join-Path $env:USERPROFILE ".insighter\pilot_runs\$runId"
 $profile = Join-Path $runRoot 'profile'
@@ -19,37 +19,72 @@ icacls $runRoot /inheritance:r /grant:r "$($env:USERNAME):(OI)(CI)F" /T /C
 Confirm the ACL, available space, approved storage location, and the model folder before proceeding. Set the model-root value to the approved model folder without printing it:
 
 ```powershell
-$modelRoot = 'C:\path\to\approved-model-folder'
+$modelRoot = 'C:\Users\63961\face_poc_models'
 if (-not $modelRoot -or -not (Test-Path -LiteralPath $modelRoot -PathType Container)) {
     throw 'The approved face model folder is unavailable.'
 }
+```
+
+The model root must remain outside the repository. The evaluator's socket guard is Python-level only. Before a real-data run, an administrator must block outbound traffic for the exact face-venv interpreter:
+
+```powershell
+New-NetFirewallRule -DisplayName 'InSighter face evaluator outbound block' `
+    -Direction Outbound -Program $facePython -Action Block -Profile Any
 ```
 
 Do not paste participant images or identifiers into chat. Do not point the evaluator at the repository, a production database, or an unapproved photo folder.
 
 ## Pilot layout check
 
-The approved pilot data folder is `C:\face_eval_data`. The layout check only checks the dataset layout; it does not authenticate anyone. Each participant folder must contain the consented images required by the evaluator. Keep the output separate from both the input folder and repository.
+The minimum is 10 participants for the default 80/20 mode and 20 for identity-disjoint 50/50 calibration. Each participant needs at least six photos spanning at least two capture sessions. The split also needs at least four template-session images and at least one separate probe-session image; use ten images across two sessions for a balanced generated dry-run. Record the session label at capture time; do not infer it later. The session manifest and group map are side files outside both the data folder and repository. Group-map labels must be anonymous categories, never names, initials, account identifiers, or participant codes.
 
-Run these commands from a project checkout that contains `scripts/face_eval.py`; this documentation-only branch does not include the evaluator script.
+Use a generated disposable dataset for dry-runs. The runbook example below assumes 12 synthetic participant folders with ten generated images each, five from each of two sessions:
 
 ```powershell
-$data = 'C:\face_eval_data'
-$layoutCommand = "& '$facePython' scripts\face_eval.py --data '$data' --out '$out\pilot-layout.json' --check-layout"
+$data = Join-Path $runRoot 'generated-data'
+$sessions = Join-Path $runRoot 'sessions.json'
+$groups = Join-Path $runRoot 'groups.json'
+$result = Join-Path $out 'pilot-metrics.json'
+$layoutCommand = "& '$facePython' scripts\face_eval.py --data '$data' --check-layout"
 & 'C:\insighter_runlog\run.ps1' -Command $layoutCommand `
     -DatabasePath (Join-Path $runRoot 'throwaway.sqlite3') `
     -Port 5067 -UserProfile $profile `
-    -ExtraEnv @{ INSIGHTER_FACE_MODEL_ROOT = $modelRoot }
+    -ExtraEnv @{}
+
+$planCommand = "& '$facePython' scripts\face_eval.py --data '$data' --sessions '$sessions' --groups '$groups' --seed 2026 --check-plan"
+& 'C:\insighter_runlog\run.ps1' -Command $planCommand `
+    -DatabasePath (Join-Path $runRoot 'throwaway.sqlite3') `
+    -Port 5067 -UserProfile $profile `
+    -ExtraEnv @{}
 ```
 
-Do not run against `C:\face_eval_data` unless its dataset and use have received partner approval. Stop and report a missing dependency or failed layout check; do not install dependencies or bypass a failure.
+`--check-plan` validates participant/photo counts, image headers, seed, sessions, and optional group mapping without loading models. The session manifest is a JSON object keyed by the exact synthetic folder and image names; every image maps to the session label recorded at capture time. For example:
+
+```json
+{
+  "synthetic-person-001": {
+    "generated-001.png": "session-a",
+    "generated-002.png": "session-a",
+    "generated-003.png": "session-a",
+    "generated-004.png": "session-a",
+    "generated-005.png": "session-a",
+    "generated-006.png": "session-b",
+    "generated-007.png": "session-b",
+    "generated-008.png": "session-b",
+    "generated-009.png": "session-b",
+    "generated-010.png": "session-b"
+  }
+}
+```
+
+The group-map file is a JSON object mapping every participant folder to an anonymous category, for example `{"synthetic-person-001":"cohort-a"}`. Do not put participant names or codes in the labels.
 
 ## Full evaluation
 
 Run only after the layout check passes and the partner has approved the exact image set, procedure, retention, and output location. Use a fresh run folder for each attempt.
 
 ```powershell
-$fullCommand = "& '$facePython' scripts\face_eval.py --data '$data' --out '$out\pilot-metrics.json'"
+$fullCommand = "& '$facePython' scripts\face_eval.py --data '$data' --out '$result' --sessions '$sessions' --groups '$groups' --seed 2026 --overwrite"
 & 'C:\insighter_runlog\run.ps1' -Command $fullCommand `
     -DatabasePath (Join-Path $runRoot 'throwaway.sqlite3') `
     -Port 5067 -UserProfile $profile `
@@ -70,6 +105,6 @@ The manual application camera test is blocked until Phase 4 provides the face pa
 
 ## Generated-image command dry-run
 
-Before any pilot, validate the commands using generated images in a disposable folder, not `C:\face_eval_data`. Create a test layout with the evaluator's minimum number of synthetic image files per test identity, lock the output folder, and run the same layout/full command forms through the wrapper using that disposable data path. Do not use participant files, the real profile database, or production models for this dry-run. A missing model or no-face result is a validation failure to report, not a reason to change thresholds or install packages.
+Before any pilot, run the exact layout, plan, and full commands above against a disposable generated 12-person dataset. Keep every generated image, sidecar, output, temporary profile, and throwaway database under the disposable run root. Do not use participant files, the real profile database, or any real image. A model-load failure is reported by category; do not install packages or bypass a failure. The generated full run is a command-path check only, not evidence about recognition accuracy or a threshold.
 
-Dry-run evidence collected for this draft: the face venv generated two folders with six synthetic 64x64 PNGs each. Through the wrapper, the layout command returned `{"layout_errors":0,"people":2,"photos_per_person":{"max":6,"median":6.0,"min":6}}`. The full command was also invoked with a disposable empty model directory and returned the sanitized `{"errors":{"evaluation_error":1}}` with exit code 2. The approved model-root variable was unset and no model weights were available, so this does not validate recognizer output or metrics. No packages were installed and no real photo folder was accessed.
+Generated-data dry-run completed through the wrapper: 12 synthetic participants, 120 generated images, 10 images per participant across two sessions. `--check-layout` reported 12 participants and zero layout errors; `--check-plan` reported 12 participants, 120 source images, and two sessions per participant with no errors. The full command completed with final stdout line `{"error_categories": 0, "images": 120, "people": 12, "status": "complete"}`. Noise images produced no face metrics; this validates the CLI/model-loading path only, not recognition performance.

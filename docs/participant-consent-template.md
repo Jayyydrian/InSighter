@@ -19,6 +19,28 @@ I have been told that this is a capstone prototype evaluation of face-authentica
 
 Participation is limited to adults aged 18 or older. [Partner DPO: confirm the eligibility rule and approved age-verification process.]
 
+## Capture and evaluation procedure
+
+No real-photo capture or real-face camera test may begin until written partner approval, this notice's completion, and DPO review are documented. The partner has asked to continue exploring face recognition, but WebAuthn cannot prove a face was used and remains a disabled spike. Face sign-in stays disabled by default; password fallback remains available. The approved scope and administrator safeguards must be explained here before recruitment: [DPO/partner to complete].
+
+The evaluation requires at least 10 participants for an 80/20 split or 20 for an identity-disjoint 50/50 split, at least six photos per participant, and at least two capture sessions per participant. The split also requires at least four template-session images and one separate probe-session image; a balanced generated-data dry-run should use ten images per participant, five per session. The operator records the anonymous session label at capture time. Session manifests and optional group maps are stored outside the photo folder; group labels must be anonymous categories, not names or participant codes.
+
+Generated-data command examples (not authorization to run on real data):
+
+```powershell
+$facePython = 'C:\Users\63961\face_integration_env_v2\Scripts\python.exe'
+$layoutCommand = "& '$facePython' scripts\face_eval.py --data '$data' --check-layout"
+$planCommand = "& '$facePython' scripts\face_eval.py --data '$data' --sessions '$sessions' --groups '$groups' --seed 2026 --check-plan"
+$fullCommand = "& '$facePython' scripts\face_eval.py --data '$data' --out '$result' --sessions '$sessions' --groups '$groups' --seed 2026 --overwrite"
+```
+
+Invoke only through `C:\insighter_runlog\run.ps1` with isolated `INSIGHTER_DB_PATH`, `INSIGHTER_PORT`, and `USERPROFILE`; supply `INSIGHTER_FACE_MODEL_ROOT` for the full run. The model root must be outside the repository. The socket guard is Python-level only; an administrator must block outbound traffic for the exact face-venv `python.exe` using:
+
+```powershell
+New-NetFirewallRule -DisplayName 'InSighter face evaluator outbound block' `
+    -Direction Outbound -Program $facePython -Action Block -Profile Any
+```
+
 ## What may be collected
 
 Depending on the separately approved pilot procedure, the project may collect:
