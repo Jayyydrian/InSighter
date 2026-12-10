@@ -29,6 +29,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 SUPPORTED_SUFFIXES = frozenset({".jpg", ".jpeg", ".png"})
 MAX_IMAGE_BYTES = 25 * 1024 * 1024
+MAX_IMAGE_HEADER_BYTES = 1024 * 1024
 MAX_IMAGE_PIXELS = 20_000_000
 MIN_PHOTOS_PER_PERSON = 6
 MIN_EVALUATION_PARTICIPANTS = 10
@@ -226,7 +227,7 @@ def _write_result(output: Path, payload: dict[str, Any], *, overwrite: bool) -> 
 def validate_group_map_location(
     group_map: Path | None,
     data: Path,
-    output: Path,
+    output: Path | None,
 ) -> Path | None:
     if group_map is None:
         return None
@@ -237,7 +238,7 @@ def validate_group_map_location(
         or _inside(resolved_group_map, data)
     ):
         raise ValueError("invalid_group_map_location")
-    if resolved_group_map == output:
+    if output is not None and resolved_group_map == output:
         raise ValueError("output_matches_group_map")
     return resolved_group_map
 
@@ -297,29 +298,35 @@ def _hamming_distance(left: int, right: int) -> int:
 
 def _perceptual_hash(image: Any, cv2: Any, np: Any) -> int:
     gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
-    resized = cv2.resize(gray, (8, 8), interpolation=cv2.INTER_AREA)
-    pixels = np.asarray(resized, dtype=np.float32).reshape(-1)
-    average = float(np.mean(pixels))
-    value = 0
-    for bit, pixel in enumerate(pixels):
-        value |= int(float(pixel) >= average) << bit
-    return value
+    resized = cv2.resize(gray, (17, 16), interpolation=cv2.INTER_AREA)
+    bits = np.asarray(resized[:, 1:] >= resized[:, :-1]).reshape(-1)
+    return sum(int(bit) << index for index, bit in enumerate(bits))
 
 
 def _build_split_plan(
     participant_images: dict[str, list[dict[str, Any]]],
     seed: int,
     calibration_fraction: float = CALIBRATION_PARTICIPANT_FRACTION,
+    minimum_participants: int | None = None,
 ) -> tuple[dict[str, dict[str, dict[str, Any]]], dict[str, int]]:
+    minimum_participants = max(
+        minimum_participants or 0,
+        (
+            MIN_IDENTITY_DISJOINT_CALIBRATION_PARTICIPANTS
+            if calibration_fraction == IDENTITY_DISJOINT_CALIBRATION_FRACTION
+            else MIN_EVALUATION_PARTICIPANTS
+        ),
+    )
     if (
         isinstance(seed, bool)
         or not isinstance(seed, int)
         or seed < 0
         or not math.isfinite(calibration_fraction)
         or not 0 < calibration_fraction < 1
-        or len(participant_images) < MIN_EVALUATION_PARTICIPANTS
     ):
         raise ValueError("invalid_split_dataset")
+    if len(participant_images) < minimum_participants:
+        raise ValueError(f"too_few_people_minimum_{minimum_participants}")
 
     exact_hash_owners: dict[str, set[str]] = {}
     exact_hash_counts: Counter[str] = Counter()
@@ -349,9 +356,9 @@ def _build_split_plan(
         for participant, images in filtered_images.items()
         for image in images
     ]
+    near_duplicate_hashes: set[str] = set()
     for left_index, (left_person, left_image) in enumerate(all_images):
-        for right_index in range(left_index + 1, len(all_images)):
-            right_person, right_image = all_images[right_index]
+        for right_person, right_image in all_images[left_index + 1 :]:
             if (
                 left_person != right_person
                 and _hamming_distance(
@@ -359,30 +366,34 @@ def _build_split_plan(
                     right_image["perceptual_hash"],
                 ) <= NEAR_DUPLICATE_HAMMING_DISTANCE
             ):
-                raise ValueError("cross_participant_near_duplicate")
-
-    participant_names = sorted(participant_images)
-    participant_names.sort(
-        key=lambda participant: hashlib.sha256(
-            f"participant-split:{seed}:{participant}".encode("utf-8")
-        ).digest()
+                near_duplicate_hashes.add(left_image["content_hash"])
+                near_duplicate_hashes.add(right_image["content_hash"])
+    cross_participant_near_duplicate_count = sum(
+        image["content_hash"] in near_duplicate_hashes
+        for images in filtered_images.values()
+        for image in images
     )
-    calibration_count = math.floor(len(participant_names) * calibration_fraction)
-    if calibration_count < 2 or len(participant_names) - calibration_count < 2:
-        raise ValueError("invalid_cohort_sizes")
-    cohort_by_participant = {
-        participant: (
-            "calibration" if index < calibration_count else "heldout"
-        )
-        for index, participant in enumerate(participant_names)
+    filtered_images = {
+        participant: [
+            image
+            for image in images
+            if image["content_hash"] not in near_duplicate_hashes
+        ]
+        for participant, images in filtered_images.items()
     }
 
-    plan: dict[str, dict[str, dict[str, Any]]] = {}
+    errors: Counter[str] = Counter()
+    errors["cross_participant_duplicate"] = cross_participant_duplicate_count
+    errors["cross_participant_near_duplicate"] = (
+        cross_participant_near_duplicate_count
+    )
+    prepared: dict[str, dict[str, dict[str, Any]]] = {}
     duplicate_group_count = 0
     for participant in sorted(filtered_images):
         images = filtered_images[participant]
         if len(images) < MIN_PHOTOS_PER_PERSON:
-            raise ValueError("insufficient_images_for_split")
+            errors["insufficient_images_after_near_duplicate_grouping"] += 1
+            continue
         parent = list(range(len(images)))
 
         def find(index: int) -> int:
@@ -424,6 +435,10 @@ def _build_split_plan(
             )
             representatives.append(representative)
 
+        if len(representatives) < MIN_PHOTOS_PER_PERSON:
+            errors["insufficient_images_after_near_duplicate_grouping"] += 1
+            continue
+
         session_labels = sorted(
             {session for image in representatives for session in image["source_sessions"]}
         )
@@ -448,7 +463,8 @@ def _build_split_plan(
             session_components.setdefault(find_session(label), set()).add(label)
         components = list(session_components.values())
         if len(components) < 2:
-            raise ValueError("insufficient_separated_sessions")
+            errors["insufficient_separated_sessions"] += 1
+            continue
 
         components.sort(
             key=lambda component: hashlib.sha256(
@@ -473,9 +489,9 @@ def _build_split_plan(
             if set(image["source_sessions"]).issubset(probe_component)
         ]
         if len(template_images) < 4 or not probe_images:
-            raise ValueError("insufficient_images_after_duplicate_grouping")
+            errors["insufficient_images_after_near_duplicate_grouping"] += 1
+            continue
 
-        cohort = cohort_by_participant[participant]
         person_plan: dict[str, dict[str, Any]] = {}
         for image in representatives:
             image_sessions = image["source_sessions"]
@@ -487,15 +503,41 @@ def _build_split_plan(
                 if components[next(iter(component_ids))] == probe_component
                 else "template"
             )
-            image["split"] = f"{cohort}_{side}"
+            image["split_side"] = side
             person_plan[image["filename"]] = image
-        plan[participant] = person_plan
+        prepared[participant] = person_plan
+
+    participant_names = sorted(prepared)
+    if len(participant_names) < minimum_participants:
+        raise ValueError(f"too_few_people_minimum_{minimum_participants}")
+    participant_names.sort(
+        key=lambda participant: hashlib.sha256(
+            f"participant-split:{seed}:{participant}".encode("utf-8")
+        ).digest()
+    )
+    calibration_count = math.floor(len(participant_names) * calibration_fraction)
+    if calibration_count < 2 or len(participant_names) - calibration_count < 2:
+        raise ValueError("invalid_cohort_sizes")
+    cohort_by_participant = {
+        participant: (
+            "calibration" if index < calibration_count else "heldout"
+        )
+        for index, participant in enumerate(participant_names)
+    }
+    plan: dict[str, dict[str, dict[str, Any]]] = {}
+    for participant, records in prepared.items():
+        cohort = cohort_by_participant[participant]
+        for image in records.values():
+            image["split"] = f"{cohort}_{image.pop('split_side')}"
+        plan[participant] = records
+
     return plan, {
         "calibration_participants": calibration_count,
         "heldout_participants": len(participant_names) - calibration_count,
+        "participants_after_exclusion": len(participant_names),
         "calibration_fraction": calibration_fraction,
         "near_duplicate_groups": duplicate_group_count,
-        "cross_participant_duplicate": cross_participant_duplicate_count,
+        **errors,
     }
 
 
@@ -507,6 +549,18 @@ def _calibration_fraction(args: argparse.Namespace, participant_count: int) -> f
     return IDENTITY_DISJOINT_CALIBRATION_FRACTION
 
 
+def _required_participants(args: argparse.Namespace) -> int:
+    return max(
+        MIN_EVALUATION_PARTICIPANTS,
+        getattr(args, "min_people", MIN_EVALUATION_PARTICIPANTS),
+        (
+            MIN_IDENTITY_DISJOINT_CALIBRATION_PARTICIPANTS
+            if getattr(args, "identity_disjoint_calibration", False)
+            else 0
+        ),
+    )
+
+
 def _collect_split_plan(
     people_dirs: list[Path],
     manifest_path: Path,
@@ -514,6 +568,7 @@ def _collect_split_plan(
     cv2: Any,
     np: Any,
     calibration_fraction: float = CALIBRATION_PARTICIPANT_FRACTION,
+    minimum_participants: int | None = None,
 ) -> tuple[
     dict[str, dict[str, Path]],
     dict[str, dict[str, dict[str, Any]]],
@@ -569,6 +624,7 @@ def _collect_split_plan(
         preflight_images,
         seed,
         calibration_fraction,
+        minimum_participants,
     )
     paths_by_person = {
         person: {path.name: path for path in paths}
@@ -767,6 +823,19 @@ def _read_image_header(data: bytes, suffix: str) -> tuple[int, int]:
             return width, height
         offset += segment_length
     raise ValueError("invalid_image_header")
+
+
+def _read_image_dimensions(path: Path) -> tuple[int, int]:
+    with path.open("rb") as image_file:
+        header = image_file.read(MAX_IMAGE_HEADER_BYTES)
+    width, height = _read_image_header(header, path.suffix.lower())
+    if (
+        width < 1
+        or height < 1
+        or width * height > MAX_IMAGE_PIXELS
+    ):
+        raise ValueError("image_dimensions_rejected")
+    return width, height
 
 
 def _preprocess_camera_frame(image: Any, cv2: Any, np: Any) -> Any:
@@ -1430,6 +1499,41 @@ def _latency_summary(values: list[float]) -> dict[str, int | float | None]:
     }
 
 
+def _protocol_descriptions(calibration_fraction: float) -> dict[str, str]:
+    calibration_percent = round(calibration_fraction * 100)
+    heldout_percent = 100 - calibration_percent
+    mode = (
+        "identity-disjoint 50/50 calibration/held-out"
+        if calibration_fraction == IDENTITY_DISJOINT_CALIBRATION_FRACTION
+        else "identity-disjoint 80/20 calibration/held-out"
+    )
+    return {
+        "split": (
+            "A seeded participant-level cohort split is identity-disjoint. "
+            "Within each participant and cohort, exact-byte duplicates and "
+            "16x16 difference-hash near-duplicates are grouped; template and "
+            "probe images are assigned by capture-session components."
+        ),
+        "template_selection": (
+            "Calibration and held-out templates use the same rule: select the "
+            "four template-session embeddings with the lowest absolute yaw "
+            "proxy and average them, or select the single lowest-yaw embedding. "
+            "Probe images come from separate capture sessions."
+        ),
+        "threshold_selection": (
+            "The threshold is selected only from calibration-cohort impostor "
+            "scores. The smallest resolvable empirical FAR is 1/n calibration "
+            "impostor pairs; no threshold is reported when that resolution is "
+            "above the target FAR of 1e-3."
+        ),
+        "participant_allocation": (
+            f"Seeded {mode} split: {calibration_percent}% calibration and "
+            f"{heldout_percent}% held-out participants; participant identities "
+            "do not overlap."
+        ),
+    }
+
+
 def _make_templates_and_scores(
     model_records: dict[str, dict[str, list[dict[str, Any]]]],
     np: Any,
@@ -1661,10 +1765,15 @@ def _group_metrics(
     safe_group_for_person = {
         person: safe_labels[label] for person, label in group_for_person.items()
     }
+    evaluated_people = {
+        person
+        for person, records in heldout.items()
+        if records and person in templates
+    }
     members_by_group = {
         group: [
             person for person, label in safe_group_for_person.items()
-            if label == group
+            if label == group and person in evaluated_people
         ]
         for group in safe_labels.values()
     }
@@ -1753,12 +1862,13 @@ def _run(args: argparse.Namespace) -> tuple[Path, dict[str, Any]]:
     )
     if getattr(args, "seed", None) is None:
         raise ValueError("split_seed_required")
+    minimum_people = _required_participants(args)
     people_dirs, photo_counts, layout_errors = _layout_summary(
         data_root,
-        getattr(args, "min_people", MIN_EVALUATION_PARTICIPANTS),
+        minimum_people,
     )
-    if len(people_dirs) < getattr(args, "min_people", MIN_EVALUATION_PARTICIPANTS):
-        raise ValueError("too_few_people")
+    if len(people_dirs) < minimum_people:
+        raise ValueError(f"too_few_people_minimum_{minimum_people}")
     if layout_errors:
         raise ValueError("invalid_layout")
     calibration_fraction = _calibration_fraction(args, len(people_dirs))
@@ -1805,6 +1915,7 @@ def _run(args: argparse.Namespace) -> tuple[Path, dict[str, Any]]:
         cv2,
         np,
         calibration_fraction,
+        minimum_people,
     )
     image_count = sum(len(records) for records in split_plan.values())
 
@@ -1833,9 +1944,14 @@ def _run(args: argparse.Namespace) -> tuple[Path, dict[str, Any]]:
         for model in model_objects
     }
     errors: Counter[str] = Counter()
-    errors["cross_participant_duplicate"] += split_summary[
-        "cross_participant_duplicate"
-    ]
+    for category in (
+        "cross_participant_duplicate",
+        "cross_participant_near_duplicate",
+        "insufficient_images_after_near_duplicate_grouping",
+        "insufficient_separated_sessions",
+    ):
+        if split_summary.get(category, 0):
+            errors[category] += split_summary[category]
     no_face_counts: Counter[str] = Counter()
     detection_attempt_counts: Counter[str] = Counter()
     detection_success_counts: Counter[str] = Counter()
@@ -1845,6 +1961,8 @@ def _run(args: argparse.Namespace) -> tuple[Path, dict[str, Any]]:
     }
     for person in people_dirs:
         person_key = person.name
+        if person_key not in split_plan:
+            continue
         person_paths = paths_by_person[person_key]
         person_decoded_images = 0
         person_no_face: Counter[str] = Counter()
@@ -1975,7 +2093,7 @@ def _run(args: argparse.Namespace) -> tuple[Path, dict[str, Any]]:
         errors,
     )
     _ensure_no_network_attempts()
-    person_count = len(people_dirs)
+    person_count = len(split_plan)
     pair_counts = {
         "genuine": {
             name: {
@@ -2020,36 +2138,20 @@ def _run(args: argparse.Namespace) -> tuple[Path, dict[str, Any]]:
                 "cross_participant_duplicate"
             ],
             "near_duplicate_method": (
-                "Perceptual hash, Hamming distance <= 4, grouped per participant; "
-                "cross-participant near-duplicates reject the dataset."
+                "16x16 horizontal difference hash, Hamming distance <= 4; "
+                "cross-participant near-duplicate images are excluded."
             ),
             "session_allocation": (
                 "Near-duplicate-linked sessions are kept together; each participant "
                 "has separate template and probe session components."
             ),
-            "participant_allocation": (
-                "Seeded 80/20 split; participant identities do not overlap."
-            ),
+            "participant_allocation": _protocol_descriptions(
+                split_summary["calibration_fraction"]
+            )["participant_allocation"],
         },
         "protocol": {
             "latency_batch_size": 1,
-            "split": (
-                "Per person, deduplicate identical image bytes by SHA-256 and "
-                "sort unique hashes; the first max(5, min(n-1, floor(0.8*n))) "
-                "are calibration and the rest are held-out test images. A "
-                "content hash can belong to only one split."
-            ),
-            "template_selection": (
-                "Averaged templates use four calibration embeddings with the "
-                "lowest absolute landmark yaw proxy. Single-frontal templates "
-                "use the lowest-yaw calibration embedding. Probes come only "
-                "from held-out images; identifiers are never emitted."
-            ),
-            "threshold_selection": (
-                "Calibration split only. The smallest resolvable empirical FAR "
-                "is 1/n calibration impostor pairs; no threshold is reported "
-                "when target FAR is below that resolution."
-            ),
+            **_protocol_descriptions(calibration_fraction),
             "detector_comparison": (
                 "Different detectors, small sample; confidence intervals are "
                 "descriptive and do not establish detector superiority."
@@ -2292,12 +2394,13 @@ def _validate_split_only(
     )
     if args.seed is None:
         raise ValueError("split_seed_required")
+    minimum_people = _required_participants(args)
     people_dirs, photo_counts, layout_errors = _layout_summary(
         data_root,
-        args.min_people,
+        minimum_people,
     )
-    if len(people_dirs) < args.min_people:
-        raise ValueError("too_few_people")
+    if len(people_dirs) < minimum_people:
+        raise ValueError(f"too_few_people_minimum_{minimum_people}")
     if layout_errors:
         raise ValueError("invalid_layout")
     calibration_fraction = _calibration_fraction(args, len(people_dirs))
@@ -2320,6 +2423,7 @@ def _validate_split_only(
         cv2,
         np,
         calibration_fraction,
+        minimum_people,
     )
     split_counts = Counter(
         record["split"]
@@ -2330,7 +2434,7 @@ def _validate_split_only(
         "status": "split_validated",
         "face_inference_performed": False,
         "counts": {
-            "participants": len(people_dirs),
+            "participants": len(plan),
             "source_images": sum(
                 1
                 for person in people_dirs
@@ -2352,11 +2456,6 @@ def _validate_split_only(
             ],
         },
         "photos_per_person": photo_counts,
-        "errors": {
-            "cross_participant_duplicate": split_summary[
-                "cross_participant_duplicate"
-            ]
-        },
         "split": {
             "seed": args.seed,
             "mode": (
@@ -2365,19 +2464,126 @@ def _validate_split_only(
                 else "seeded_identity_disjoint_80_20"
             ),
             "calibration_fraction": split_summary["calibration_fraction"],
-            "participant_allocation": (
-                "Seeded identity-disjoint calibration and held-out participants."
-            ),
+            **_protocol_descriptions(calibration_fraction),
             "session_allocation": (
                 "Capture sessions and near-duplicate-linked sessions remain "
                 "within template or probe partition."
             ),
             "near_duplicate_method": (
-                "Perceptual hash, Hamming distance <= 4, grouped per participant; "
-                "cross-participant near-duplicates reject the dataset."
+                "16x16 horizontal difference hash, Hamming distance <= 4; "
+                "cross-participant near-duplicate images are excluded."
             ),
         },
+        "errors": {
+            category: count
+            for category, count in split_summary.items()
+            if category.startswith("cross_participant")
+            or category.startswith("insufficient_")
+            if count
+        },
     }
+
+
+def _check_plan(args: argparse.Namespace) -> tuple[dict[str, int | float], Counter[str]]:
+    data_root = args.data.expanduser().resolve()
+    errors: Counter[str] = Counter()
+    if not data_root.is_dir() or _inside(data_root, REPO_ROOT):
+        return {}, Counter({"invalid_data_location": 1})
+
+    people_dirs, photo_counts, layout_errors = _layout_summary(
+        data_root,
+        minimum_people=0,
+    )
+    if layout_errors:
+        errors["invalid_layout"] += layout_errors
+    minimum_people = _required_participants(args)
+    if len(people_dirs) < minimum_people:
+        errors[f"too_few_people_minimum_{minimum_people}"] += (
+            minimum_people - len(people_dirs)
+        )
+    if args.seed is None or args.seed < 0:
+        errors["split_seed_required"] += 1
+
+    images_by_person = {
+        person.name: {
+            path.name
+            for path in person.iterdir()
+            if path.is_file()
+            and not path.is_symlink()
+            and path.suffix.lower() in SUPPORTED_SUFFIXES
+        }
+        for person in people_dirs
+    }
+    source_image_count = sum(len(images) for images in images_by_person.values())
+    for participant, image_names in images_by_person.items():
+        if len(image_names) < MIN_PHOTOS_PER_PERSON:
+            errors["insufficient_photos_per_participant"] += 1
+        for image_name in image_names:
+            image_path = data_root / participant / image_name
+            try:
+                _read_image_dimensions(image_path)
+            except (OSError, ValueError):
+                errors["invalid_image_header"] += 1
+
+    sessions_by_person: dict[str, dict[str, str]] | None = None
+    try:
+        manifest_path = validate_session_manifest_location(
+            args.sessions,
+            data_root,
+        )
+        sessions_by_person = _read_session_manifest(
+            manifest_path,
+            images_by_person,
+        )
+    except ValueError as exc:
+        category = str(exc)
+        if category not in {
+            "session_manifest_required",
+            "invalid_session_manifest_location",
+            "invalid_session_manifest",
+        }:
+            category = "invalid_session_manifest"
+        errors[category] += 1
+    if sessions_by_person is not None:
+        for sessions in sessions_by_person.values():
+            if len(set(sessions.values())) < 2:
+                errors["insufficient_sessions_per_participant"] += 1
+
+    try:
+        group_map_path = validate_group_map_location(
+            args.groups,
+            data_root,
+            None,
+        )
+        _read_group_map(
+            group_map_path,
+            {person.name for person in people_dirs},
+        )
+    except ValueError as exc:
+        category = str(exc)
+        if category not in {
+            "invalid_group_map_location",
+            "invalid_group_map",
+        }:
+            category = "invalid_group_map"
+        errors[category] += 1
+
+    counts: dict[str, int | float] = {
+        "participants": len(people_dirs),
+        "source_images": source_image_count,
+        "photos_per_participant_min": photo_counts["min"],
+        "photos_per_participant_median": photo_counts["median"],
+        "photos_per_participant_max": photo_counts["max"],
+        "minimum_sessions_per_participant": (
+            min(
+                (len(set(sessions.values())) for sessions in sessions_by_person.values()),
+                default=0,
+            )
+            if sessions_by_person is not None
+            else 0
+        ),
+    }
+    return counts, errors
 
 
 def _build_argument_parser() -> argparse.ArgumentParser:
@@ -2387,13 +2593,30 @@ def _build_argument_parser() -> argparse.ArgumentParser:
     parser.add_argument("--groups", type=Path)
     parser.add_argument("--sessions", type=Path)
     parser.add_argument("--seed", type=int)
-    parser.add_argument("--min-people", type=int, default=MIN_EVALUATION_PARTICIPANTS)
+    parser.add_argument(
+        "--min-people",
+        type=int,
+        default=MIN_EVALUATION_PARTICIPANTS,
+        help="Raise the default minimum of 10 participants; 50/50 calibration requires at least 20.",
+    )
     parser.add_argument("--min-group-size", type=int, default=MIN_GROUP_SIZE)
-    parser.add_argument("--identity-disjoint-calibration", action="store_true")
+    parser.add_argument(
+        "--identity-disjoint-calibration",
+        action="store_true",
+        help="Use identity-disjoint 50/50 cohorts; requires at least 20 participants.",
+    )
     parser.add_argument("--include-synthetic-timing", action="store_true")
     parser.add_argument("--overwrite", action="store_true")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--check-layout", action="store_true")
+    mode.add_argument(
+        "--check-plan",
+        action="store_true",
+        help=(
+            "Check participant/photo/session counts, headers, seed and optional group map "
+            "without loading models; minimums are 10 participants, or 20 for 50/50."
+        ),
+    )
     mode.add_argument("--validate-split", action="store_true")
     return parser
 
@@ -2449,6 +2672,38 @@ def main(argv: list[str] | None = None) -> int:
             )
             _write_failure(None, category)
             return 2
+    if arguments.check_plan:
+        try:
+            with (
+                _network_guard(),
+                _silence_library_diagnostics(),
+                contextlib.redirect_stdout(io.StringIO()),
+                contextlib.redirect_stderr(io.StringIO()),
+                _suppress_native_streams(),
+            ):
+                counts, errors = _check_plan(arguments)
+                _ensure_no_network_attempts()
+            payload = {
+                "counts": counts,
+                "errors": dict(sorted(errors.items())),
+            }
+            if errors:
+                print(json.dumps(payload, sort_keys=True, separators=(",", ":")), file=sys.stderr)
+                return 2
+            print(
+                json.dumps(
+                    {"status": "plan_validated", **payload},
+                    sort_keys=True,
+                    separators=(",", ":"),
+                )
+            )
+            return 0
+        except NetworkAccessBlocked:
+            _write_failure(None, "network_attempt")
+            return 2
+        except Exception as exc:
+            _write_failure(None, _classify_exception(exc))
+            return 2
     if arguments.validate_split:
         if arguments.out is None:
             _write_failure(None, "invalid_arguments")
@@ -2500,7 +2755,12 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         except Exception as exc:
             category = _classify_exception(exc)
-            if isinstance(exc, ValueError) and str(exc) in {
+            if (
+                isinstance(exc, ValueError)
+                and str(exc).startswith("too_few_people_minimum_")
+            ):
+                category = str(exc)
+            elif isinstance(exc, ValueError) and str(exc) in {
                 "invalid_data_location",
                 "output_inside_repository",
                 "output_inside_data",
@@ -2571,7 +2831,12 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     except Exception as exc:
         category = _classify_exception(exc)
-        if isinstance(exc, ValueError) and str(exc) in {
+        if (
+            isinstance(exc, ValueError)
+            and str(exc).startswith("too_few_people_minimum_")
+        ):
+            category = str(exc)
+        elif isinstance(exc, ValueError) and str(exc) in {
             "invalid_data_location",
             "output_inside_repository",
             "output_inside_data",

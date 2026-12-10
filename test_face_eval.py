@@ -1,7 +1,11 @@
 import contextlib
 from collections import Counter
 import io
+import json
 import socket
+import struct
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -93,7 +97,7 @@ class FaceEvaluationSafetyTests(unittest.TestCase):
             self.assertEqual(result, 2)
             self.assertEqual(
                 json.loads(output.read_text(encoding="utf-8")),
-                {"errors": {"too_few_people": 1}},
+                {"errors": {"too_few_people_minimum_10": 1}},
             )
             self.assertNotIn("private-participant", stderr.getvalue())
 
@@ -160,6 +164,25 @@ class FaceEvaluationSafetyTests(unittest.TestCase):
         self.assertEqual(result["group_1"]["participant_count"], 5)
         self.assertEqual(result["group_1"]["detection_counts"]["no_face_detected"], 10)
         self.assertNotIn("private-label", repr(result))
+
+    def test_group_minimum_counts_only_heldout_participants(self):
+        people = [f"private-person-{index}" for index in range(5)]
+        heldout = {people[0]: [{"embedding": (1.0, 0.0)}]}
+        templates = {person: (1.0, 0.0) for person in people}
+        result = face_eval._group_metrics(
+            heldout,
+            templates,
+            0.5,
+            {person: "private-label" for person in people},
+            {person: {"decoded_images": 1} for person in people},
+            min_group_size=5,
+        )
+
+        self.assertNotIn("group_1", result)
+        self.assertEqual(
+            result["suppressed_small_group"],
+            {"group_count": 1, "participant_count": 1},
+        )
 
     def test_failure_report_contains_category_only_not_exception_text(self):
         with tempfile.TemporaryDirectory(prefix="face-eval-out-") as directory:
@@ -767,7 +790,7 @@ class FaceEvaluationInputTests(unittest.TestCase):
         self.assertEqual(len(grouped["source_sessions"]), 2)
 
     def test_split_rejects_small_cohort_and_cross_identity_duplicates(self):
-        with self.assertRaisesRegex(ValueError, "invalid_split_dataset"):
+        with self.assertRaisesRegex(ValueError, "too_few_people_minimum_10"):
             face_eval._build_split_plan(
                 self.synthetic_participant_images(count=9),
                 3,
@@ -794,16 +817,41 @@ class FaceEvaluationInputTests(unittest.TestCase):
         source["participant-01"][0]["perceptual_hash"] = source[
             "participant-00"
         ][0]["perceptual_hash"]
-        with self.assertRaisesRegex(ValueError, "cross_participant_near_duplicate"):
-            face_eval._build_split_plan(source, 3)
+        affected_hashes = {
+            source["participant-00"][0]["content_hash"],
+            source["participant-01"][0]["content_hash"],
+        }
+        plan, counts = face_eval._build_split_plan(source, 3)
+        self.assertEqual(counts["cross_participant_near_duplicate"], 2)
+        self.assertTrue(
+            all(
+                record["content_hash"] not in affected_hashes
+                for records in plan.values()
+                for record in records.values()
+            )
+        )
         source = self.synthetic_participant_images()
         for records in source.values():
             for record in records:
                 record["session"] = "single-session"
-        with self.assertRaisesRegex(ValueError, "insufficient_separated_sessions"):
+        with self.assertRaisesRegex(ValueError, "too_few_people_minimum_10"):
             face_eval._build_split_plan(source, 3)
 
-    def test_perceptual_hash_is_deterministic_average_hash(self):
+    def test_within_person_burst_excludes_participant_when_too_few_images_remain(self):
+        source = self.synthetic_participant_images(count=11)
+        for record in source["participant-00"]:
+            record["perceptual_hash"] = 0
+
+        plan, counts = face_eval._build_split_plan(source, 3)
+
+        self.assertNotIn("participant-00", plan)
+        self.assertEqual(
+            counts["insufficient_images_after_near_duplicate_grouping"],
+            1,
+        )
+        self.assertEqual(counts["participants_after_exclusion"], 10)
+
+    def test_perceptual_hash_is_deterministic_16_by_16_difference_hash(self):
         import numpy as np
 
         class Cv2Stub:
@@ -818,16 +866,16 @@ class FaceEvaluationInputTests(unittest.TestCase):
             def resize(image, _size, interpolation):
                 if interpolation != Cv2Stub.INTER_AREA:
                     raise AssertionError("unexpected interpolation")
-                return np.arange(64, dtype=np.float32).reshape(8, 8)
+                return np.arange(272, dtype=np.float32).reshape(16, 17)
 
         image = np.zeros((4, 4, 3), dtype=np.uint8)
         actual = face_eval._perceptual_hash(image, Cv2Stub, np)
-        coefficients = np.arange(64, dtype=np.float32)
-        average = float(np.mean(coefficients))
         expected = sum(
-            1 << index
-            for index, coefficient in enumerate(coefficients)
-            if coefficient >= average
+            int(value) << index
+            for index, value in enumerate(
+                (np.arange(272, dtype=np.float32).reshape(16, 17)[:, 1:]
+                 >= np.arange(272, dtype=np.float32).reshape(16, 17)[:, :-1]).reshape(-1)
+            )
         )
         self.assertEqual(actual, expected)
         self.assertEqual(
@@ -964,11 +1012,80 @@ class FaceEvaluationInputTests(unittest.TestCase):
         self.assertEqual(payload["counts"]["participants"], 10)
         self.assertEqual(payload["counts"]["source_images"], 100)
         self.assertEqual(
+            payload["split"]["mode"],
+            "seeded_identity_disjoint_80_20",
+        )
+        self.assertIn(
+            "80% calibration and 20% held-out",
+            payload["split"]["participant_allocation"],
+        )
+        self.assertEqual(
             payload["counts"]["unique_images_after_near_duplicate_grouping"],
             100,
         )
         self.assertNotIn("synthetic-person-", repr(payload))
         self.assertNotIn("capture-session-", repr(payload))
+
+    def test_protocol_text_matches_the_selected_cohort_mode(self):
+        for fraction, expected in (
+            (face_eval.CALIBRATION_PARTICIPANT_FRACTION, "80% calibration and 20% held-out"),
+            (face_eval.IDENTITY_DISJOINT_CALIBRATION_FRACTION, "50% calibration and 50% held-out"),
+        ):
+            protocol = face_eval._protocol_descriptions(fraction)
+            self.assertIn(expected, protocol["participant_allocation"])
+
+    def test_subprocess_cli_restores_stdout_and_stderr_after_check_plan(self):
+        with tempfile.TemporaryDirectory(prefix="face-eval-cli-streams-") as directory:
+            root = Path(directory)
+            data = root / "generated-data"
+            data.mkdir()
+            sessions = {}
+            png_header = (
+                b"\x89PNG\r\n\x1a\n"
+                + struct.pack(">I", 13)
+                + b"IHDR"
+                + struct.pack(">II", 16, 16)
+            )
+            for participant_index in range(10):
+                participant = f"synthetic-person-{participant_index:02}"
+                folder = data / participant
+                folder.mkdir()
+                sessions[participant] = {}
+                for image_index in range(6):
+                    filename = f"generated-{image_index:02}.png"
+                    (folder / filename).write_bytes(png_header)
+                    sessions[participant][filename] = (
+                        f"capture-{image_index // 3}"
+                    )
+            sessions_path = root / "sessions.json"
+            sessions_path.write_text(json.dumps(sessions), encoding="utf-8")
+            code = (
+                "from unittest.mock import patch; "
+                "from scripts import face_eval; "
+                "args = ['--data', r'"
+                + str(data)
+                + "', '--sessions', r'"
+                + str(sessions_path)
+                + "', '--seed', '7', '--check-plan']; "
+                "guard = patch.object(face_eval, '_load_model', side_effect=AssertionError('model loaded')); "
+                "guard.start(); "
+                "first = face_eval.main(args); "
+                "second = face_eval.main(args[:-2] + ['-1', '--check-plan']); "
+                "guard.stop(); "
+                "raise SystemExit(0 if first == 0 and second == 2 else 1)"
+            )
+            result = subprocess.run(
+                [sys.executable, "-c", code],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('"status":"plan_validated"', result.stdout)
+        self.assertIn('"split_seed_required":1', result.stderr)
+        self.assertNotIn("synthetic-person-", result.stdout + result.stderr)
+        self.assertNotIn(str(root), result.stdout + result.stderr)
 
     @staticmethod
     def synthetic_participant_images(count=10):
