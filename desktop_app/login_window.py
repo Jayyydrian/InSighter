@@ -3,10 +3,12 @@ import logging
 from PyQt6.QtWidgets import (
     QVBoxLayout, QLabel, QLineEdit, QPushButton, QFrame, QHBoxLayout
 )
-from PyQt6.QtCore import Qt, pyqtSignal
+from PyQt6.QtCore import pyqtSignal
 
 from desktop_app.api_client import ApiClient, ApiError
 from desktop_app.async_utils import run_async
+from desktop_app.camera_capture_dialog import capture_camera_frames
+from desktop_app.face_camera import Camera, CameraError, OpenCVCamera
 from desktop_app.safe_text import plain_label
 from desktop_app.theme import GridBackground
 
@@ -16,12 +18,23 @@ logger = logging.getLogger(__name__)
 class LoginWindow(GridBackground):
     login_succeeded = pyqtSignal(object)  # emits the ApiClient once authenticated
 
-    def __init__(self):
+    def __init__(self, camera: Camera | None = None, camera_factory=None):
         super().__init__()
         self.client = ApiClient()
+        self.camera = camera
+        self.camera_factory = camera_factory or OpenCVCamera
+        self._face_attempt = False
         self.setWindowTitle("InSighter · Sign In")
         self.setFixedSize(420, 480)
         self._build_ui()
+        run_async(
+            self.client.get_face_login_enabled,
+            self._face_feature_loaded,
+            lambda _exc: None,
+            parent=self,
+            key="face-feature",
+            report_success=False,
+        )
 
     def _build_ui(self):
         outer = QVBoxLayout(self)
@@ -67,6 +80,11 @@ class LoginWindow(GridBackground):
         self.login_btn.clicked.connect(self._attempt_login)
         card_layout.addWidget(self.login_btn)
 
+        self.face_login_btn = QPushButton("Sign In with Face")
+        self.face_login_btn.clicked.connect(self._attempt_face_login)
+        self.face_login_btn.hide()
+        card_layout.addWidget(self.face_login_btn)
+
         self.error_label = plain_label("")
         self.error_label.setObjectName("error")
         self.error_label.setWordWrap(True)
@@ -103,7 +121,7 @@ class LoginWindow(GridBackground):
             self.error_label.setText("Please enter both username and password.")
             return
 
-        self.login_btn.setEnabled(False)
+        self._set_auth_controls_enabled(False)
         self.login_btn.setText("Signing in…")
         self.error_label.setText("")
 
@@ -114,19 +132,103 @@ class LoginWindow(GridBackground):
             parent=self,
         )
 
+    def _attempt_face_login(self):
+        if not self.face_login_btn.isEnabled():
+            return
+        username = self.username_input.text().strip()
+        if not username:
+            self.error_label.setText("Enter your username to use face sign-in.")
+            return
+
+        self._face_attempt = True
+        self._set_auth_controls_enabled(False)
+        self.login_btn.setText("Signing in…")
+        self.face_login_btn.setText("Preparing camera…")
+        self.error_label.setText("")
+        run_async(
+            lambda: self.client.begin_face_login(username),
+            lambda challenge: self._capture_face_frames(username, challenge),
+            self._login_failed,
+            parent=self,
+        )
+
+    def _face_feature_loaded(self, enabled):
+        is_enabled = bool(enabled)
+        self.face_login_btn.setVisible(is_enabled)
+        self.setFixedHeight(520 if is_enabled else 480)
+
+    def _capture_face_frames(self, username, challenge):
+        camera = self.camera
+        try:
+            if camera is None:
+                camera = self.camera_factory()
+                self.camera = camera
+            sequence = challenge["sequence"]
+            prompts = (
+                *(
+                    f"Turn your face toward the {direction} side of the preview"
+                    for direction in sequence
+                ),
+                "Look forward",
+            )
+            frames = capture_camera_frames(camera, prompts, self)
+        except CameraError as exc:
+            logger.warning("Face-camera capture failed: %s", type(exc).__name__)
+            self._login_failed(exc)
+            return
+        except Exception as exc:
+            logger.warning("Face-camera provider failed: %s", type(exc).__name__)
+            self._login_failed(exc)
+            return
+        self.face_login_btn.setText("Verifying face…")
+        run_async(
+            lambda: self.client.face_login(username, frames, challenge),
+            self._login_succeeded,
+            self._login_failed,
+            parent=self,
+        )
+
+    def _set_auth_controls_enabled(self, enabled):
+        self.login_btn.setEnabled(enabled)
+        self.face_login_btn.setEnabled(enabled)
+
     def _login_succeeded(self, success):
-        self.login_btn.setEnabled(True)
+        self._set_auth_controls_enabled(True)
         self.login_btn.setText("Sign In")
+        self.face_login_btn.setText("Sign In with Face")
+        was_face_attempt = self._face_attempt
+        self._face_attempt = False
         if success:
             self.login_succeeded.emit(self.client)
         else:
-            self.error_label.setText("Invalid username or password.")
+            self.error_label.setText(
+                "Face sign-in failed. You can use password sign-in below."
+                if was_face_attempt
+                else "Invalid username or password."
+            )
 
     def _login_failed(self, exc):
-        self.login_btn.setEnabled(True)
+        self._set_auth_controls_enabled(True)
         self.login_btn.setText("Sign In")
+        self.face_login_btn.setText("Sign In with Face")
+        was_face_attempt = self._face_attempt
+        self._face_attempt = False
+        if was_face_attempt:
+            if isinstance(exc, CameraError):
+                self.error_label.setText(str(exc))
+                return
+            self.error_label.setText(
+                "Face sign-in failed. You can use password sign-in below."
+            )
+            return
         if isinstance(exc, ApiError):
             self.error_label.setText(exc.message)
         else:
             logger.warning("Sign-in request failed: %s", exc)
             self.error_label.setText("Could not reach the InSighter backend.")
+
+    def closeEvent(self, event):
+        close = getattr(self.camera, "close", None)
+        if callable(close):
+            close()
+        super().closeEvent(event)

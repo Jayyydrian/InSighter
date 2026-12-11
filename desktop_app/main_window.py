@@ -5,6 +5,8 @@ from PyQt6.QtWidgets import (
 from PyQt6.QtCore import Qt, QTimer, QDateTime
 from desktop_app.async_utils import run_async
 from desktop_app.connection_state import CONNECTED, ConnectionMonitor
+from desktop_app.face_camera import Camera, OpenCVCamera
+from desktop_app.face_template_dialog import FaceTemplateDialog
 from desktop_app.safe_text import plain_label
 
 from desktop_app.dashboard_tab import DashboardTab
@@ -48,16 +50,35 @@ class _NavItem(QPushButton):
 
 
 class MainWindow(QMainWindow):
-    def __init__(self, client, on_logout):
+    def __init__(
+        self,
+        client,
+        on_logout,
+        camera: Camera | None = None,
+        camera_factory=None,
+    ):
         super().__init__()
         self.client = client
         self.on_logout = on_logout
+        self.camera = camera
+        self.camera_factory = camera_factory or OpenCVCamera
         self._logged_out = False
         self.connection_monitor = ConnectionMonitor(self)
         self.client.connection_monitor = self.connection_monitor
         self.setWindowTitle("InSighter -- Insider Threat Monitoring Console")
         self.resize(1280, 820)
         self._build_ui()
+        if self.client.role != "admin":
+            feature_loader = getattr(self.client, "get_face_login_enabled", None)
+            if callable(feature_loader):
+                run_async(
+                    feature_loader,
+                    self._face_feature_loaded,
+                    lambda _exc: None,
+                    parent=self,
+                    key="face-feature",
+                    report_success=False,
+                )
         if hasattr(self, "uav_tab"):
             self.uav_tab.configuration_saved.connect(self.dashboard_tab.refresh)
         if hasattr(self, "baseline_setup_tab"):
@@ -170,11 +191,43 @@ class MainWindow(QMainWindow):
         role_label.setStyleSheet(f"color:{MUTED2}; font-size:11px; font-family:Consolas,monospace;")
         h.addWidget(role_label)
 
+        self.face_settings_btn = None
+        if (
+            self.client.role != "admin"
+            and getattr(self.client, "auth_method", None) == "password"
+        ):
+            self.face_settings_btn = QPushButton("Face sign-in")
+            self.face_settings_btn.clicked.connect(self._manage_face_template)
+            self.face_settings_btn.hide()
+            h.addWidget(self.face_settings_btn)
+
         logout_btn = QPushButton("Log out")
         logout_btn.clicked.connect(self._logout)
         h.addWidget(logout_btn)
 
         return bar
+
+    def _manage_face_template(self):
+        if (
+            self.face_settings_btn is None
+            or self.face_settings_btn.isHidden()
+            or getattr(self.client, "auth_method", None) != "password"
+        ):
+            return
+        dialog = FaceTemplateDialog(
+            self.client,
+            camera=self.camera,
+            camera_factory=self.camera_factory,
+            parent=self,
+        )
+        dialog.exec()
+
+    def _face_feature_loaded(self, enabled):
+        if self.face_settings_btn is not None:
+            self.face_settings_btn.setVisible(
+                bool(enabled)
+                and getattr(self.client, "auth_method", None) == "password"
+            )
 
     def _divider(self):
         d = QFrame()
