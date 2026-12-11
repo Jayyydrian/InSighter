@@ -350,6 +350,113 @@ class FaceApiClientTests(unittest.TestCase):
         )
         self.assertEqual(login_call.kwargs["headers"]["X-CSRF-Token"], "csrf-before")
 
+    def test_face_challenge_route_uses_extended_read_timeout(self):
+        client = ApiClient()
+        client._csrf_token = "csrf"
+        request = Mock(
+            return_value=self._response(
+                200,
+                {"nonce": "nonce", "sequence": ["left", "right", "left"]},
+            )
+        )
+        with (
+            patch.dict(
+                os.environ,
+                {
+                    "INSIGHTER_API_CONNECT_TIMEOUT": "3",
+                    "INSIGHTER_API_READ_TIMEOUT": "5",
+                    "INSIGHTER_API_FACE_READ_TIMEOUT": "20",
+                },
+                clear=True,
+            ),
+            patch.object(api_client, "BASE_URL", "https://backend.invalid"),
+            patch.object(client.session, "request", request),
+        ):
+            client.begin_face_login("synthetic-user")
+
+        self.assertEqual(request.call_args.args[1], "https://backend.invalid/api/face/challenge")
+        self.assertEqual(request.call_args.kwargs["timeout"], (3.0, 20.0))
+
+    def test_face_login_route_uses_extended_read_timeout(self):
+        client = ApiClient()
+        client._csrf_token = "csrf"
+        request = Mock(
+            side_effect=[
+                self._response(200, {"authenticated": True}),
+                self._response(200, {"csrf_token": "csrf-after"}),
+                self._response(200, {"username": "synthetic-user", "role": "user"}),
+            ]
+        )
+        with (
+            patch.dict(
+                os.environ,
+                {
+                    "INSIGHTER_API_CONNECT_TIMEOUT": "3",
+                    "INSIGHTER_API_READ_TIMEOUT": "5",
+                    "INSIGHTER_API_FACE_READ_TIMEOUT": "20",
+                },
+                clear=True,
+            ),
+            patch.object(api_client, "BASE_URL", "https://backend.invalid"),
+            patch.object(client.session, "request", request),
+        ):
+            client.face_login(
+                "synthetic-user",
+                (b"frame-1", b"frame-2", b"frame-3", b"frame-4"),
+                {"nonce": "nonce", "sequence": ["left", "right", "left"]},
+            )
+
+        login_call = request.call_args_list[0]
+        self.assertEqual(login_call.args[1], "https://backend.invalid/api/face/login")
+        self.assertEqual(login_call.kwargs["timeout"], (3.0, 20.0))
+
+    def test_face_enrollment_route_uses_extended_read_timeout(self):
+        client = ApiClient()
+        client._csrf_token = "csrf"
+        request = Mock(return_value=self._response(200, {"enrolled": True}))
+        with (
+            patch.dict(
+                os.environ,
+                {
+                    "INSIGHTER_API_CONNECT_TIMEOUT": "3",
+                    "INSIGHTER_API_READ_TIMEOUT": "5",
+                    "INSIGHTER_API_FACE_READ_TIMEOUT": "20",
+                },
+                clear=True,
+            ),
+            patch.object(api_client, "BASE_URL", "https://backend.invalid"),
+            patch.object(client.session, "request", request),
+        ):
+            client.enroll_face_template(
+                (b"frame-1", b"frame-2", b"frame-3", b"frame-4"),
+                "synthetic-password",
+            )
+
+        self.assertEqual(request.call_args.args[1], "https://backend.invalid/api/face/enroll")
+        self.assertEqual(request.call_args.kwargs["timeout"], (3.0, 20.0))
+
+    def test_face_template_deletion_route_uses_extended_read_timeout(self):
+        client = ApiClient()
+        client._csrf_token = "csrf"
+        request = Mock(return_value=self._response(200, {"deleted": True}))
+        with (
+            patch.dict(
+                os.environ,
+                {
+                    "INSIGHTER_API_CONNECT_TIMEOUT": "3",
+                    "INSIGHTER_API_READ_TIMEOUT": "5",
+                    "INSIGHTER_API_FACE_READ_TIMEOUT": "20",
+                },
+                clear=True,
+            ),
+            patch.object(api_client, "BASE_URL", "https://backend.invalid"),
+            patch.object(client.session, "request", request),
+        ):
+            self.assertTrue(client.delete_face_template("synthetic-password"))
+
+        self.assertEqual(request.call_args.args[1], "https://backend.invalid/api/face/template")
+        self.assertEqual(request.call_args.kwargs["timeout"], (3.0, 20.0))
+
     def test_face_login_marks_camera_jpeg_frames_with_jpeg_content_type(self):
         client = ApiClient()
         client._csrf_token = "csrf"
