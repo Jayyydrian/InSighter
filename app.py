@@ -1,7 +1,12 @@
+import json
 import logging
 import math
 import os
 import re
+import os
+import threading
+from pathlib import Path
+from functools import wraps
 
 from flask import Flask, jsonify, request, redirect, url_for, session
 from werkzeug.exceptions import BadRequest
@@ -29,6 +34,16 @@ from auth import (
     login_required,
     log_action,
     authenticate_login,
+    establish_authenticated_session,
+    consume_face_challenge,
+    issue_face_challenge,
+    record_face_authentication_failure,
+    current_user,
+    allow_face_inference_attempt,
+    face_authentication_is_locked,
+    clear_face_authentication_failures,
+    FACE_CHALLENGE_TTL_SECONDS,
+    find_active_user_by_username,
     current_user,
     rotate_session,
 )
@@ -41,24 +56,302 @@ from ingestion import (
 from host_binding import warn_if_non_loopback_host
 from database import Row, connect, ensure_database
 from privacy import hash_identifier
-import psutil, time, os, threading, secrets, requests
+import psutil, time, secrets, requests
 from sector_config import DEFAULT_SECTOR, SECTORS, get_active_sector, get_sector_config, monitoring_scope as calculate_monitoring_scope
 from risk_thresholds import get_thresholds, validate_thresholds
+from face_auth.crypto import require_face_key
+from face_auth.errors import (
+    FaceAuthError,
+    FaceDependenciesMissing,
+    ModelMismatchError,
+    ModelAssetsMissing,
+)
+from face_auth.frames import (
+    MAX_FRAME_HEIGHT,
+    MAX_FACE_REQUEST_BYTES,
+    MAX_FRAME_WIDTH,
+    InvalidFaceRequest,
+    parse_face_frames,
+    validate_face_image_header,
+)
+from face_auth.liveness import (
+    demo_frame_variation_passes,
+    demo_head_turn_sequence_passes,
+)
+from face_auth.matching import ThresholdRegistry, match_template
+from face_auth.providers import CPU_PROVIDER, CUDA_PROVIDER
+from face_auth.rate_limit import (
+    KeyedSlidingWindowRateLimiter,
+    SlidingWindowRateLimiter,
+)
+from face_auth.store import FaceTemplateStore
 
 logger = logging.getLogger(__name__)
+demo_liveness_passes = demo_frame_variation_passes
 
 app = Flask(__name__)
 app.secret_key = os.environ.get("INSIGHTER_SECRET_KEY")
 if not app.secret_key:
     raise RuntimeError("Set INSIGHTER_SECRET_KEY to a stable, randomly generated secret")
+if os.environ.get("INSIGHTER_FACE_LOGIN") == "1":
+    require_face_key()
 app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
 app.config["SESSION_COOKIE_HTTPONLY"] = True
 app.config["SESSION_COOKIE_SECURE"] = os.environ.get("INSIGHTER_COOKIE_SECURE", "1") == "1"
 app.session_interface = DatabaseSessionInterface()
+if os.environ.get("INSIGHTER_WEBAUTHN_ENABLED") == "1":
+    from webauthn_auth.routes import blueprint as webauthn_blueprint
+
+    app.register_blueprint(webauthn_blueprint)
 # Lets desktop_app/server_launcher.py tell a genuinely-fresh backend process apart
 # from a stale one left running from before app.py was last edited on disk, instead
 # of silently reusing whatever already answers on the port (see /api/_backend-info).
 _APP_FILE_MTIME = os.path.getmtime(__file__)
+_face_recognizer = None
+_face_recognizer_lock = threading.Lock()
+_face_challenge_limiter = SlidingWindowRateLimiter(60, 60)
+_face_challenge_ip_limiter = KeyedSlidingWindowRateLimiter(10, 60)
+_face_inference_ip_limiter = KeyedSlidingWindowRateLimiter(5, 60)
+
+
+class FaceRuntimeUnavailable(RuntimeError):
+    pass
+
+
+def _face_login_enabled():
+    return os.environ.get("INSIGHTER_FACE_LOGIN") == "1"
+
+
+def _get_face_recognizer():
+    global _face_recognizer
+    if _face_recognizer is not None:
+        return _face_recognizer
+
+    model_root = os.environ.get("INSIGHTER_FACE_MODEL_ROOT")
+    if not model_root:
+        raise ModelAssetsMissing("INSIGHTER_FACE_MODEL_ROOT is not configured.")
+    from face_auth.download_models import PROJECT_ROOT
+
+    resolved_root = Path(model_root).expanduser().resolve()
+    if resolved_root == PROJECT_ROOT or PROJECT_ROOT in resolved_root.parents:
+        raise ModelAssetsMissing("Face model assets must be outside the repository.")
+    requested_provider = os.environ.get("INSIGHTER_FACE_PROVIDER", CPU_PROVIDER)
+    if requested_provider not in {CPU_PROVIDER, CUDA_PROVIDER}:
+        raise ValueError("INSIGHTER_FACE_PROVIDER is invalid.")
+    providers = (
+        (CUDA_PROVIDER, CPU_PROVIDER)
+        if requested_provider == CUDA_PROVIDER
+        else (CPU_PROVIDER,)
+    )
+    from face_auth.recognizers import AuraFaceYuNetRecognizer
+
+    with _face_recognizer_lock:
+        if _face_recognizer is None:
+            _face_recognizer = AuraFaceYuNetRecognizer(resolved_root, providers)
+    return _face_recognizer
+
+
+def _ensure_face_runtime():
+    if not _face_login_enabled():
+        raise FaceDependenciesMissing("Face login is disabled.")
+    face_key = require_face_key()
+    try:
+        recognizer = _get_face_recognizer()
+    except Exception as exc:
+        logger.warning(
+            "Face recognizer initialization failed: %s",
+            type(exc).__name__,
+        )
+        raise FaceRuntimeUnavailable("Face recognizer is unavailable.") from exc
+    raw_threshold = os.environ.get("INSIGHTER_FACE_THRESHOLD")
+    if raw_threshold is None:
+        raise ValueError("INSIGHTER_FACE_THRESHOLD is not configured.")
+    try:
+        threshold = float(raw_threshold)
+    except ValueError as exc:
+        raise ValueError("INSIGHTER_FACE_THRESHOLD is invalid.") from exc
+    thresholds = ThresholdRegistry(
+        {(recognizer.metadata.model_id, recognizer.metadata.provider): threshold}
+    )
+    return recognizer, thresholds, face_key
+
+
+def _unavailable_face_response(exc):
+    logger.warning("Face authentication unavailable: %s", type(exc).__name__)
+    return jsonify({"status": "unavailable"}), 503
+
+
+def _read_face_json():
+    if request.mimetype != "application/json":
+        raise InvalidFaceRequest("Invalid face request.")
+    content_length = request.content_length
+    if (
+        content_length is None
+        or content_length <= 0
+        or content_length > MAX_FACE_REQUEST_BYTES
+    ):
+        raise InvalidFaceRequest("Invalid face request.")
+    raw_body = request.get_data(cache=False)
+    if len(raw_body) > MAX_FACE_REQUEST_BYTES:
+        raise InvalidFaceRequest("Invalid face request.")
+    try:
+        payload = json.loads(raw_body)
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError):
+        raise InvalidFaceRequest("Invalid face request.") from None
+    finally:
+        raw_body = b""
+    if not isinstance(payload, dict):
+        raise InvalidFaceRequest("Invalid face request.")
+    return payload
+
+
+def _face_login_response_time(view):
+    @wraps(view)
+    def wrapped(*args, **kwargs):
+        try:
+            minimum = float(os.environ.get("INSIGHTER_FACE_MIN_LOGIN_SECONDS", "0.25"))
+        except ValueError as exc:
+            raise RuntimeError(
+                "INSIGHTER_FACE_MIN_LOGIN_SECONDS must be a non-negative number."
+            ) from exc
+        if not math.isfinite(minimum) or not 0 <= minimum <= 2:
+            raise RuntimeError(
+                "INSIGHTER_FACE_MIN_LOGIN_SECONDS must be between 0 and 2."
+            )
+        started = time.perf_counter()
+        response = view(*args, **kwargs)
+        remaining = minimum - (time.perf_counter() - started)
+        if remaining > 0:
+            time.sleep(remaining)
+        return response
+
+    return wrapped
+
+
+def _face_feature_required(view):
+    @wraps(view)
+    def wrapped(*args, **kwargs):
+        if not _face_login_enabled():
+            return jsonify({"error": "Not found."}), 404
+        return view(*args, **kwargs)
+
+    return wrapped
+
+
+def _verify_face_step_up(user, password):
+    if not isinstance(password, str) or not password:
+        return False
+    verified, _ = authenticate_login(user["username"], password)
+    return bool(verified and verified["id"] == user["id"])
+
+
+def _face_username(value):
+    if not isinstance(value, str) or not value.strip() or len(value) > 128:
+        raise InvalidFaceRequest("Invalid face request.")
+    return value.strip().casefold()
+
+
+def _decode_face_frame(data):
+    import numpy as np
+
+    content_type = "image/png" if data.startswith(b"\x89PNG\r\n\x1a\n") else "image/jpeg"
+    validate_face_image_header(data, content_type)
+
+    from face_auth.recognizers import _require_module
+
+    cv2 = _require_module("cv2")
+    try:
+        frame = cv2.imdecode(
+            np.frombuffer(data, dtype=np.uint8),
+            cv2.IMREAD_COLOR,
+        )
+    except cv2.error:
+        raise InvalidFaceRequest("Invalid face request.") from None
+    if (
+        frame is None
+        or len(frame.shape) != 3
+        or frame.shape[2] != 3
+        or frame.shape[1] > MAX_FRAME_WIDTH
+        or frame.shape[0] > MAX_FRAME_HEIGHT
+    ):
+        raise InvalidFaceRequest("Invalid face request.")
+    return frame, cv2
+
+
+def _face_embedding(encoded_frames, recognizer, prompt_sequence=None):
+    frames = []
+    try:
+        cv2 = None
+        for encoded in encoded_frames:
+            frame, cv2 = _decode_face_frame(encoded)
+            frames.append(frame)
+        if not demo_liveness_passes(frames, cv2):
+            return None, "frame_variation_failed"
+
+        embeddings = []
+        landmarks_by_frame = []
+        for frame in frames:
+            aligned_faces = recognizer.detect_align(frame)
+            if len(aligned_faces) != 1:
+                return None, "face_detection_failed"
+            aligned_face = aligned_faces[0]
+            landmarks = getattr(aligned_face, "landmarks", None)
+            if prompt_sequence is not None:
+                if landmarks is None:
+                    return None, "head_turn_failed"
+                landmarks_by_frame.append(landmarks)
+            embeddings.append(recognizer.embed(aligned_face))
+            del aligned_face, aligned_faces
+
+        if prompt_sequence is not None and not demo_head_turn_sequence_passes(
+            landmarks_by_frame, prompt_sequence
+        ):
+            return None, "head_turn_failed"
+
+        mean_embedding = tuple(
+            sum(values) / len(values)
+            for values in zip(*embeddings, strict=True)
+        )
+        from face_auth.matching import normalize_embedding
+
+        return normalize_embedding(mean_embedding), None
+    finally:
+        frames.clear()
+
+
+def _active_face_user(username):
+    return find_active_user_by_username(username)
+
+
+def _audit_face_login_failure(username, category):
+    log_action(username or "unknown", "FACE_LOGIN_FAILED", f"category={category}")
+
+
+def _face_login_failure(username, category, *, count_failure=True):
+    retry_after = (
+        record_face_authentication_failure(username)
+        if count_failure
+        else None
+    )
+    if retry_after:
+        log_action(
+            username or "unknown",
+            "FACE_LOGIN_LOCKOUT",
+            "category=attempt_limit",
+        )
+    else:
+        _audit_face_login_failure(username, category)
+    logger.info("Face login rejected: %s", category)
+    return jsonify({"authenticated": False}), 401
+
+
+def _parse_face_request(expected_fields):
+    payload = _read_face_json()
+    if set(payload) != expected_fields:
+        payload.clear()
+        raise InvalidFaceRequest("Invalid face request.")
+    return payload
+
 
 ensure_database()
 startup_conn = connect()
@@ -111,6 +404,13 @@ def backend_info():
 
 @app.before_request
 def enforce_csrf():
+    if request.path.startswith("/api/face/") and not _face_login_enabled():
+        return jsonify({"error": "Not found."}), 404
+    if (
+        request.path.startswith("/api/webauthn/")
+        and os.environ.get("INSIGHTER_WEBAUTHN_ENABLED") != "1"
+    ):
+        return jsonify({"error": "Not found."}), 404
     if request.method not in {"POST", "PUT", "PATCH", "DELETE"}:
         return None
     if request.path == "/api/ingest":
@@ -142,6 +442,281 @@ def csrf_token():
     return jsonify({"csrf_token": session["csrf_token"]})
 
 
+@app.route("/api/features")
+def application_features():
+    return jsonify({"face_login": _face_login_enabled()})
+
+
+@app.route("/api/face/challenge", methods=["POST"])
+def face_challenge():
+    if not _face_login_enabled():
+        return jsonify({"error": "Not found."}), 404
+    client_ip = request.remote_addr or "unknown"
+    if not _face_challenge_ip_limiter.allow(client_ip):
+        logger.info("Face challenge rejected: per_ip_rate_limit")
+        return jsonify({"status": "unavailable"}), 429
+    if not _face_challenge_limiter.allow():
+        logger.info("Face challenge rejected: rate_limit")
+        return jsonify({"status": "unavailable"}), 503
+    try:
+        payload = _parse_face_request({"username"})
+        username = _face_username(payload["username"])
+        payload.clear()
+    except InvalidFaceRequest:
+        logger.info("Face challenge rejected: input_rejected")
+        return jsonify({"error": "Invalid request."}), 400
+    try:
+        _ensure_face_runtime()
+    except (FaceRuntimeUnavailable, FaceAuthError, RuntimeError, ValueError) as exc:
+        return _unavailable_face_response(exc)
+    prompt_sequence = [
+        secrets.choice(("left", "right"))
+        for _ in range(3)
+    ]
+    nonce = issue_face_challenge(username, prompt_sequence)
+    return jsonify(
+        {
+            "nonce": nonce,
+            "sequence": prompt_sequence,
+            "expires_in": FACE_CHALLENGE_TTL_SECONDS,
+        }
+    )
+
+
+@app.route("/api/face/login", methods=["POST"])
+@_face_login_response_time
+def face_login():
+    if not _face_login_enabled():
+        return jsonify({"error": "Not found."}), 404
+    client_ip = request.remote_addr or "unknown"
+    if not _face_inference_ip_limiter.allow(client_ip):
+        logger.info("Face login rejected: per_ip_rate_limit")
+        return jsonify({"authenticated": False}), 429
+    try:
+        payload = _read_face_json()
+        username = _face_username(payload.get("username"))
+        nonce = payload.get("nonce")
+        prompt_sequence = payload.get("sequence")
+    except InvalidFaceRequest:
+        logger.info("Face login rejected: input_rejected")
+        _audit_face_login_failure("unknown", "invalid_request")
+        return jsonify({"authenticated": False}), 400
+
+    expected_sequence = consume_face_challenge(username, nonce, prompt_sequence)
+    if expected_sequence is None:
+        payload.clear()
+        return _face_login_failure(username, "challenge_rejected")
+    if not allow_face_inference_attempt():
+        payload.clear()
+        logger.info("Face login rejected: global_rate_limit")
+        _audit_face_login_failure(username, "global_rate_limit")
+        return jsonify({"authenticated": False}), 429
+    if set(payload) != {"username", "nonce", "sequence", "frames"}:
+        payload.clear()
+        logger.info("Face login rejected: input_rejected")
+        _audit_face_login_failure(username, "invalid_request")
+        return jsonify({"authenticated": False}), 400
+    try:
+        encoded_frames = list(parse_face_frames(payload["frames"]))
+    except InvalidFaceRequest:
+        payload.clear()
+        logger.info("Face login rejected: input_rejected")
+        _audit_face_login_failure(username, "invalid_request")
+        return jsonify({"authenticated": False}), 400
+    payload.clear()
+
+    try:
+        user = _active_face_user(username)
+        account_rejected = user is None or user["role"] == "admin"
+        account_locked = face_authentication_is_locked(username)
+
+        try:
+            recognizer, thresholds, face_key = _ensure_face_runtime()
+        except (FaceRuntimeUnavailable, FaceAuthError, RuntimeError, ValueError) as exc:
+            return _unavailable_face_response(exc)
+
+        try:
+            probe, rejection = _face_embedding(
+                encoded_frames,
+                recognizer,
+                expected_sequence,
+            )
+        except InvalidFaceRequest:
+            logger.info("Face login rejected: input_rejected")
+            _audit_face_login_failure(username, "invalid_request")
+            return jsonify({"authenticated": False}), 400
+        except Exception as exc:
+            logger.warning(
+                "Face verification inference failed: %s",
+                type(exc).__name__,
+            )
+            return _face_login_failure(username, "inference_failed")
+
+        if account_rejected:
+            return _face_login_failure(username, "account_rejected")
+        if account_locked:
+            logger.info("Face login rejected: account_cooldown")
+            log_action(username, "FACE_LOGIN_LOCKOUT", "category=account_locked")
+            return jsonify({"authenticated": False}), 401
+        if probe is None:
+            if rejection == "face_detection_failed":
+                return _face_login_failure(
+                    username,
+                    "face_not_detected",
+                    count_failure=False,
+                )
+            return _face_login_failure(username, rejection or "verification_failed")
+
+        try:
+            template = FaceTemplateStore.from_application_database().load(
+                user["id"],
+                recognizer.metadata,
+                face_key,
+            )
+            if template is None:
+                return _face_login_failure(username, "template_missing")
+            result = match_template(
+                probe,
+                template,
+                recognizer.metadata,
+                thresholds,
+            )
+        except ModelMismatchError:
+            return _face_login_failure(username, "model_mismatch")
+        except FaceAuthError:
+            return _face_login_failure(username, "template_rejected")
+        if not result.matched:
+            return _face_login_failure(username, "verification_failed")
+
+        clear_face_authentication_failures(username)
+        establish_authenticated_session(user)
+        log_action(username, "LOGIN_SUCCESS", "method=face")
+        return jsonify({"authenticated": True})
+    finally:
+        encoded_frames.clear()
+
+
+@app.route("/api/face/enroll", methods=["POST"])
+@_face_feature_required
+@login_required
+def face_enroll():
+    client_ip = request.remote_addr or "unknown"
+    if not _face_inference_ip_limiter.allow(client_ip):
+        return jsonify({"enrolled": False}), 429
+    user = current_user()
+    if user is None or user["role"] == "admin":
+        return jsonify({"enrolled": False}), 403
+
+    payload = None
+    encoded_frames = []
+    try:
+        payload = _parse_face_request({"frames", "password", "consent"})
+        if payload["consent"] is not True:
+            payload.clear()
+            log_action(
+                user["username"],
+                "FACE_ENROLLMENT_REJECTED",
+                "category=consent_required",
+            )
+            return jsonify({"enrolled": False}), 400
+        if not _verify_face_step_up(user, payload["password"]):
+            payload.clear()
+            log_action(user["username"], "FACE_ENROLLMENT_REJECTED", "category=step_up_failed")
+            return jsonify({"enrolled": False}), 403
+        encoded_frames = list(parse_face_frames(payload["frames"]))
+        payload.clear()
+    except InvalidFaceRequest:
+        if payload is not None:
+            payload.clear()
+        logger.info("Face enrollment rejected: input_rejected")
+        log_action(
+            user["username"],
+            "FACE_ENROLLMENT_REJECTED",
+            "category=invalid_request",
+        )
+        return jsonify({"enrolled": False}), 400
+
+    try:
+        if not allow_face_inference_attempt():
+            return jsonify({"enrolled": False}), 429
+        try:
+            recognizer, _, face_key = _ensure_face_runtime()
+        except (FaceRuntimeUnavailable, FaceAuthError, RuntimeError, ValueError) as exc:
+            return _unavailable_face_response(exc)
+        try:
+            embedding, rejection = _face_embedding(encoded_frames, recognizer)
+        except InvalidFaceRequest:
+            logger.info("Face enrollment rejected: input_rejected")
+            log_action(
+                user["username"],
+                "FACE_ENROLLMENT_REJECTED",
+                "category=invalid_request",
+            )
+            return jsonify({"enrolled": False}), 400
+        except Exception as exc:
+            logger.warning(
+                "Face enrollment inference failed: %s",
+                type(exc).__name__,
+            )
+            log_action(
+                user["username"],
+                "FACE_ENROLLMENT_REJECTED",
+                "category=inference_failed",
+            )
+            return jsonify({"enrolled": False}), 400
+        if embedding is None:
+            logger.info("Face enrollment rejected: %s", rejection)
+            category = (
+                "face_not_detected"
+                if rejection == "face_detection_failed"
+                else rejection or "verification_failed"
+            )
+            log_action(
+                user["username"],
+                "FACE_ENROLLMENT_REJECTED",
+                f"category={category}",
+            )
+            return jsonify({"enrolled": False}), 400
+        store = FaceTemplateStore.from_application_database()
+        replacing = store.exists(user["id"])
+        store.save(
+            user["id"],
+            embedding,
+            recognizer.metadata,
+            face_key,
+        )
+        log_action(
+            user["username"],
+            "FACE_TEMPLATE_REPLACED" if replacing else "FACE_TEMPLATE_ENROLLED",
+            "category=success",
+        )
+        return jsonify({"enrolled": True})
+    finally:
+        encoded_frames.clear()
+
+
+@app.route("/api/face/template", methods=["DELETE"])
+@_face_feature_required
+@login_required
+def face_template_delete():
+    user = current_user()
+    if user is None or user["role"] == "admin":
+        return jsonify({"deleted": False}), 403
+    try:
+        payload = _parse_face_request({"password"})
+    except InvalidFaceRequest:
+        return jsonify({"deleted": False}), 400
+    password = payload["password"]
+    payload.clear()
+    if not _verify_face_step_up(user, password):
+        log_action(user["username"], "FACE_TEMPLATE_DELETE_REJECTED", "category=step_up_failed")
+        return jsonify({"deleted": False}), 403
+    deleted = FaceTemplateStore.from_application_database().delete(user["id"])
+    if deleted:
+        log_action(user["username"], "FACE_TEMPLATE_DELETED", "category=success")
+    return jsonify({"deleted": deleted})
+
+
 # ── Auth routes ──────────────────────────────────────────────────────────────
 @app.route("/login", methods=["GET", "POST"])
 def login():
@@ -153,12 +728,7 @@ def login():
         password = request.form.get("password", "")
         role, retry_after = authenticate_login(username, password)
         if role:
-            session.clear()
-            rotate_session()
-            session["user_id"] = role["id"]
-            session["username"] = role["username"]
-            session["role"] = role["role"]
-            session["csrf_token"] = secrets.token_urlsafe(32)
+            establish_authenticated_session(role)
             log_action(username, "LOGIN_SUCCESS", f"role={role['role']}")
             next_url = request.args.get("next") or "/"
             return redirect(_safe_local_redirect(next_url))

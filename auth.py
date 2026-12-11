@@ -29,6 +29,11 @@ from sector_config import DEFAULT_SECTOR, SECTORS
 
 MAX_LOGIN_ATTEMPTS = 3
 LOGIN_COOLDOWN_SECONDS = 60
+FACE_CHALLENGE_TTL_SECONDS = 60
+FACE_INFERENCE_LIMIT = 10
+FACE_INFERENCE_WINDOW_SECONDS = 60
+FACE_MAX_LOGIN_ATTEMPTS = 3
+FACE_LOGIN_COOLDOWN_SECONDS = 60
 PASSWORD_HASH_ITERATIONS = 600_000
 SESSION_IDLE_SECONDS = 30 * 60
 SESSION_ABSOLUTE_SECONDS = 8 * 60 * 60
@@ -134,12 +139,349 @@ def rotate_session():
     session.modified = True
 
 
+def establish_authenticated_session(user):
+    session.clear()
+    rotate_session()
+    session["user_id"] = user["id"]
+    session["username"] = user["username"]
+    session["role"] = user["role"]
+    session["csrf_token"] = secrets.token_urlsafe(32)
+
+
 def _normalize_username(username):
     return (username or "").strip().casefold()
 
 
+def _find_user_row(conn, username):
+    normalized_username = _normalize_username(username)
+    exact = conn.execute(
+        "SELECT id, username, password_hash, role, is_active FROM users "
+        "WHERE username = ?",
+        (normalized_username,),
+    ).fetchone()
+    if exact:
+        return exact
+    for row in conn.execute(
+        "SELECT id, username, password_hash, role, is_active FROM users"
+    ):
+        if _normalize_username(row[1]) == normalized_username:
+            return row
+    return None
+
+
+def find_active_user_by_username(username):
+    conn = connect()
+    try:
+        row = _find_user_row(conn, username)
+        if not row or not row[4]:
+            return None
+        return {"id": row[0], "username": row[1], "role": row[3]}
+    finally:
+        conn.close()
+
+
 def _login_throttle_key(username, client_ip):
     return hashlib.sha256(f"{client_ip}\0{_normalize_username(username)}".encode("utf-8")).hexdigest()
+
+
+def _face_login_throttle_key(username, client_ip):
+    return "face:" + _login_throttle_key(username, client_ip)
+
+
+def _cleanup_expired_face_throttles(conn, now):
+    conn.execute(
+        "DELETE FROM login_throttle WHERE throttle_key LIKE 'face:%' "
+        "AND window_started <= ? AND locked_until <= ?",
+        (now - 900, now),
+    )
+
+
+def _record_authentication_failure(conn, username, client_ip):
+    normalized_username = _normalize_username(username)
+    throttle_key = _login_throttle_key(normalized_username, client_ip or "unknown")
+    conn.execute("BEGIN IMMEDIATE")
+    throttle = conn.execute(
+        "SELECT failed_attempts, window_started, locked_until FROM login_throttle "
+        "WHERE throttle_key = ?",
+        (throttle_key,),
+    ).fetchone()
+    now = time.time()
+    if throttle and throttle[2] > now:
+        retry_after = max(1, math.ceil(throttle[2] - now))
+        conn.rollback()
+        return retry_after
+    window_started = throttle[1] if throttle and now - throttle[1] < 900 else now
+    failed_attempts = (
+        throttle[0] if throttle and window_started == throttle[1] else 0
+    ) + 1
+    delay = min(
+        3600,
+        LOGIN_COOLDOWN_SECONDS * 2 ** max(0, failed_attempts - MAX_LOGIN_ATTEMPTS),
+    )
+    locked_until = now + delay if failed_attempts >= MAX_LOGIN_ATTEMPTS else 0
+    conn.execute(
+        """INSERT INTO login_throttle (throttle_key, failed_attempts, window_started, locked_until)
+           VALUES (?, ?, ?, ?) ON CONFLICT(throttle_key) DO UPDATE SET
+           failed_attempts=excluded.failed_attempts, window_started=excluded.window_started,
+           locked_until=excluded.locked_until""",
+        (throttle_key, failed_attempts, window_started, locked_until),
+    )
+    conn.commit()
+    return math.ceil(delay) if locked_until else None
+
+
+def _record_face_authentication_failure(conn, username, client_ip):
+    normalized_username = _normalize_username(username)
+    throttle_key = _face_login_throttle_key(
+        normalized_username,
+        client_ip or "unknown",
+    )
+    conn.execute("BEGIN IMMEDIATE")
+    now = time.time()
+    _cleanup_expired_face_throttles(conn, now)
+    throttle = conn.execute(
+        "SELECT failed_attempts, window_started, locked_until FROM login_throttle "
+        "WHERE throttle_key = ?",
+        (throttle_key,),
+    ).fetchone()
+    if throttle and throttle[2] > now:
+        retry_after = max(1, math.ceil(throttle[2] - now))
+        conn.rollback()
+        return retry_after
+    window_started = throttle[1] if throttle and now - throttle[1] < 900 else now
+    failed_attempts = (
+        throttle[0] if throttle and window_started == throttle[1] else 0
+    ) + 1
+    delay = min(
+        3600,
+        FACE_LOGIN_COOLDOWN_SECONDS
+        * 2 ** max(0, failed_attempts - FACE_MAX_LOGIN_ATTEMPTS),
+    )
+    locked_until = now + delay if failed_attempts >= FACE_MAX_LOGIN_ATTEMPTS else 0
+    conn.execute(
+        """INSERT INTO login_throttle (throttle_key, failed_attempts, window_started, locked_until)
+           VALUES (?, ?, ?, ?) ON CONFLICT(throttle_key) DO UPDATE SET
+           failed_attempts=excluded.failed_attempts, window_started=excluded.window_started,
+           locked_until=excluded.locked_until""",
+        (throttle_key, failed_attempts, window_started, locked_until),
+    )
+    conn.commit()
+    return math.ceil(delay) if locked_until else None
+
+
+def record_authentication_failure(username, client_ip=None):
+    """Apply the password login failure throttle."""
+    remote_ip = client_ip
+    if remote_ip is None:
+        remote_ip = request.remote_addr if has_request_context() else "local"
+    conn = connect()
+    try:
+        return _record_authentication_failure(conn, username, remote_ip)
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def record_face_authentication_failure(username, client_ip=None):
+    """Apply the face-only login failure throttle."""
+    remote_ip = client_ip
+    if remote_ip is None:
+        remote_ip = request.remote_addr if has_request_context() else "local"
+    conn = connect()
+    try:
+        return _record_face_authentication_failure(conn, username, remote_ip)
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def authentication_is_locked(username, client_ip=None):
+    remote_ip = client_ip
+    if remote_ip is None:
+        remote_ip = request.remote_addr if has_request_context() else "local"
+    conn = connect()
+    try:
+        row = conn.execute(
+            "SELECT locked_until FROM login_throttle WHERE throttle_key = ?",
+            (_login_throttle_key(username, remote_ip or "unknown"),),
+        ).fetchone()
+        return bool(row and row[0] > time.time())
+    finally:
+        conn.close()
+
+
+def face_authentication_is_locked(username, client_ip=None):
+    remote_ip = client_ip
+    if remote_ip is None:
+        remote_ip = request.remote_addr if has_request_context() else "local"
+    conn = connect()
+    try:
+        now = time.time()
+        conn.execute("BEGIN IMMEDIATE")
+        _cleanup_expired_face_throttles(conn, now)
+        row = conn.execute(
+            "SELECT locked_until FROM login_throttle WHERE throttle_key = ?",
+            (_face_login_throttle_key(username, remote_ip or "unknown"),),
+        ).fetchone()
+        conn.commit()
+        return bool(row and row[0] > now)
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def clear_authentication_failures(username, client_ip=None):
+    remote_ip = client_ip
+    if remote_ip is None:
+        remote_ip = request.remote_addr if has_request_context() else "local"
+    conn = connect()
+    try:
+        conn.execute(
+            "DELETE FROM login_throttle WHERE throttle_key = ?",
+            (_login_throttle_key(username, remote_ip or "unknown"),),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def clear_face_authentication_failures(username, client_ip=None):
+    remote_ip = client_ip
+    if remote_ip is None:
+        remote_ip = request.remote_addr if has_request_context() else "local"
+    conn = connect()
+    try:
+        conn.execute(
+            "DELETE FROM login_throttle WHERE throttle_key = ?",
+            (_face_login_throttle_key(username, remote_ip or "unknown"),),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def allow_face_inference_attempt():
+    now = time.time()
+    conn = connect()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute(
+            "DELETE FROM face_inference_attempts WHERE attempted_at <= ?",
+            (now - FACE_INFERENCE_WINDOW_SECONDS,),
+        )
+        attempts = conn.execute(
+            "SELECT COUNT(*) FROM face_inference_attempts"
+        ).fetchone()[0]
+        if attempts >= FACE_INFERENCE_LIMIT:
+            conn.commit()
+            return False
+        conn.execute(
+            "INSERT INTO face_inference_attempts (attempted_at) VALUES (?)",
+            (now,),
+        )
+        conn.commit()
+        return True
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def issue_face_challenge(username, prompt_sequence):
+    normalized_username = _normalize_username(username)
+    if not normalized_username or len(normalized_username) > 128:
+        raise ValueError("Invalid face challenge request.")
+    nonce = secrets.token_urlsafe(32)
+    if (
+        not isinstance(prompt_sequence, (list, tuple))
+        or len(prompt_sequence) != 3
+        or any(direction not in {"left", "right"} for direction in prompt_sequence)
+    ):
+        raise ValueError("Invalid face challenge prompt sequence.")
+    prompt_json = json.dumps(list(prompt_sequence), separators=(",", ":"))
+    nonce_hash = hashlib.sha256(nonce.encode("ascii")).hexdigest()
+    session_hash = hashlib.sha256(session.sid.encode("utf-8")).hexdigest()
+    now = time.time()
+    conn = connect()
+    try:
+        conn.execute("DELETE FROM face_challenges WHERE expires_at <= ?", (now,))
+        conn.execute(
+            "DELETE FROM face_challenges WHERE session_hash = ?",
+            (session_hash,),
+        )
+        conn.execute(
+            """INSERT INTO face_challenges
+               (nonce_hash, session_hash, username, expires_at, prompt_sequence)
+               VALUES (?, ?, ?, ?, ?)""",
+            (
+                nonce_hash,
+                session_hash,
+                normalized_username,
+                now + FACE_CHALLENGE_TTL_SECONDS,
+                prompt_json,
+            ),
+        )
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+    return nonce
+
+
+def consume_face_challenge(username, nonce, prompt_sequence):
+    if not isinstance(nonce, str) or len(nonce) != 43:
+        return None
+    try:
+        nonce_hash = hashlib.sha256(nonce.encode("ascii")).hexdigest()
+        session_hash = hashlib.sha256(session.sid.encode("utf-8")).hexdigest()
+    except (UnicodeEncodeError, AttributeError):
+        return None
+    normalized_username = _normalize_username(username)
+    conn = connect()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute(
+            "SELECT session_hash, username, expires_at, prompt_sequence "
+            "FROM face_challenges "
+            "WHERE nonce_hash = ?",
+            (nonce_hash,),
+        ).fetchone()
+        conn.execute("DELETE FROM face_challenges WHERE nonce_hash = ?", (nonce_hash,))
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+    if not bool(
+        row
+        and hmac.compare_digest(
+            row[0].encode("utf-8"),
+            session_hash.encode("utf-8"),
+        )
+        and hmac.compare_digest(
+            row[1].encode("utf-8"),
+            normalized_username.encode("utf-8"),
+        )
+        and row[2] > time.time()
+    ):
+        return None
+    try:
+        expected_sequence = json.loads(row[3])
+    except (TypeError, json.JSONDecodeError):
+        return None
+    if not isinstance(prompt_sequence, list) or prompt_sequence != expected_sequence:
+        return None
+    return expected_sequence
 
 
 def init_users_table():
@@ -227,6 +569,30 @@ def init_users_table():
             window_started REAL NOT NULL, locked_until REAL NOT NULL
         )
     """)
+    if os.environ.get("INSIGHTER_FACE_LOGIN") == "1":
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS face_challenges (
+                nonce_hash TEXT PRIMARY KEY,
+                session_hash TEXT NOT NULL,
+                username TEXT NOT NULL,
+                expires_at REAL NOT NULL,
+                prompt_sequence TEXT NOT NULL
+            )
+        """)
+        challenge_columns = {
+            row[1] for row in conn.execute("PRAGMA table_info(face_challenges)")
+        }
+        if "prompt_sequence" not in challenge_columns:
+            conn.execute(
+                "ALTER TABLE face_challenges ADD COLUMN prompt_sequence "
+                "TEXT NOT NULL DEFAULT '[]'"
+            )
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS face_inference_attempts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                attempted_at REAL NOT NULL
+            )
+        """)
     row = conn.execute("SELECT COUNT(*) FROM deployment_config").fetchone()[0]
     if row == 0:
         conn.execute("INSERT INTO deployment_config (id, sector) VALUES (1, ?)", (DEFAULT_SECTOR,))
@@ -320,14 +686,11 @@ def authenticate_login(username, password):
             "SELECT failed_attempts, window_started, locked_until FROM login_throttle WHERE throttle_key = ?",
             (throttle_key,),
         ).fetchone()
-        row = conn.execute(
-            "SELECT id, password_hash, role, is_active FROM users WHERE username = ?",
-            (normalized_username,),
-        ).fetchone()
+        row = _find_user_row(conn, normalized_username)
         locked = bool(throttle and throttle[2] > now)
-        encoded = row[1] if row and row[3] and not locked else DUMMY_PASSWORD_HASH
+        encoded = row[2] if row and row[4] and not locked else DUMMY_PASSWORD_HASH
         valid = verify_password(password or "", encoded)
-        if row and row[3] and not locked and valid:
+        if row and row[4] and not locked and valid:
             conn.execute("BEGIN IMMEDIATE")
             throttle = conn.execute(
                 "SELECT locked_until FROM login_throttle WHERE throttle_key = ?", (throttle_key,)
@@ -337,33 +700,16 @@ def authenticate_login(username, password):
                 return None, max(1, math.ceil(throttle[0] - time.time()))
             conn.execute("DELETE FROM login_throttle WHERE throttle_key = ?", (throttle_key,))
             conn.commit()
-            return {"id": row[0], "username": normalized_username, "role": row[2]}, None
+            return {"id": row[0], "username": row[1], "role": row[3]}, None
         if locked:
             retry_after = max(1, math.ceil(throttle[2] - now))
             return None, retry_after
-        conn.execute("BEGIN IMMEDIATE")
-        throttle = conn.execute(
-            "SELECT failed_attempts, window_started, locked_until FROM login_throttle WHERE throttle_key = ?",
-            (throttle_key,),
-        ).fetchone()
-        if throttle and throttle[2] > time.time():
-            retry_after = max(1, math.ceil(throttle[2] - time.time()))
-            conn.rollback()
-            return None, retry_after
-        now = time.time()
-        window_started = throttle[1] if throttle and now - throttle[1] < 900 else now
-        failed_attempts = (throttle[0] if throttle and window_started == throttle[1] else 0) + 1
-        delay = min(3600, LOGIN_COOLDOWN_SECONDS * (2 ** max(0, failed_attempts - MAX_LOGIN_ATTEMPTS)))
-        locked_until = now + delay if failed_attempts >= MAX_LOGIN_ATTEMPTS else 0
-        conn.execute(
-            """INSERT INTO login_throttle (throttle_key, failed_attempts, window_started, locked_until)
-               VALUES (?, ?, ?, ?) ON CONFLICT(throttle_key) DO UPDATE SET
-               failed_attempts=excluded.failed_attempts, window_started=excluded.window_started,
-               locked_until=excluded.locked_until""",
-            (throttle_key, failed_attempts, window_started, locked_until),
+        retry_after = _record_authentication_failure(
+            conn,
+            normalized_username,
+            client_ip or "unknown",
         )
-        conn.commit()
-        return None, math.ceil(delay) if locked_until else None
+        return None, retry_after
     except Exception:
         conn.rollback()
         raise
