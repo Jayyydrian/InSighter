@@ -131,8 +131,20 @@ def check_test_floor(test_count: int, expected_minimum: int) -> str | None:
 
 def _discover_tests(repo_root: Path):
     loader = unittest.TestLoader()
-    suite = loader.discover(start_dir=str(repo_root), pattern="test*.py", top_level_dir=str(repo_root))
-    return suite
+    original_webauthn_flag = os.environ.get("INSIGHTER_WEBAUTHN_ENABLED")
+    if importlib.util.find_spec("webauthn") is not None:
+        os.environ["INSIGHTER_WEBAUTHN_ENABLED"] = "1"
+    try:
+        return loader.discover(
+            start_dir=str(repo_root),
+            pattern="test*.py",
+            top_level_dir=str(repo_root),
+        )
+    finally:
+        if original_webauthn_flag is None:
+            os.environ.pop("INSIGHTER_WEBAUTHN_ENABLED", None)
+        else:
+            os.environ["INSIGHTER_WEBAUTHN_ENABLED"] = original_webauthn_flag
 
 
 def run_tests(repo_root: Path, env: dict[str, str] | None = None) -> int:
@@ -217,6 +229,7 @@ def main() -> int:
                     "INSIGHTER_DISABLE_BACKGROUND_SIM",
                     "INSIGHTER_LLM_WARMUP",
                     "INSIGHTER_SECRET_KEY",
+                    "INSIGHTER_WEBAUTHN_ENABLED",
                     "USERPROFILE",
                     "QT_QPA_PLATFORM",
                     "EXPECTED_MIN_TESTS",
