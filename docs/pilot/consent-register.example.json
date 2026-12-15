@@ -1,0 +1,10 @@
+{
+  "participants": [
+    {
+      "code": "<PARTICIPANT_CODE>",
+      "consent_date": "<YYYY-MM-DD>",
+      "form_version": "<APPROVED_FORM_VERSION>",
+      "withdrawn": false
+    }
+  ]
+}

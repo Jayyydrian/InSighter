@@ -1,0 +1,19 @@
+{
+  "status": "inactive",
+  "protocol_version": "0.1",
+  "partner_approval_reference": "<PARTNER_APPROVAL_REFERENCE>",
+  "dpo_review_reference": "<DPO_REVIEW_REFERENCE>",
+  "approval_date": "<YYYY-MM-DD>",
+  "retention_until": "<YYYY-MM-DD>",
+  "approved_evaluator_sha256": "<SHA256>",
+  "model_root_files": {
+    "models/buffalo_l/.face_auth_manifest.json": "<SHA256>",
+    "models/buffalo_l/1k3d68.onnx": "<SHA256>",
+    "models/buffalo_l/2d106det.onnx": "<SHA256>",
+    "models/buffalo_l/det_10g.onnx": "<SHA256>",
+    "models/buffalo_l/genderage.onnx": "<SHA256>",
+    "models/buffalo_l/w600k_r50.onnx": "<SHA256>",
+    "models/auraface/glintr100.onnx": "<SHA256>",
+    "models/yunet/face_detection_yunet_2026may.onnx": "<SHA256>"
+  }
+}
