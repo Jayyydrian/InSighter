@@ -1,7 +1,9 @@
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
 from datetime import date, timedelta
@@ -22,14 +24,19 @@ class PilotGateTests(unittest.TestCase):
         self.models = self.root / "PILOT_CANARY_MODELS"
         for folder in (
             self.repo / "scripts",
+            self.repo / "desktop_app",
+            self.repo / "face_auth",
             self.control,
             self.data,
             self.output,
             self.models,
         ):
             folder.mkdir(parents=True, exist_ok=True)
-        self.evaluator = self.repo / "scripts" / "face_eval.py"
-        self.evaluator.write_text("synthetic evaluator\n", encoding="utf-8")
+        self.source_paths = sorted(pilot_gate.FIXED_SOURCE_FILES | {"face_auth/__init__.py"})
+        for relative_name in self.source_paths:
+            source = self.repo / Path(relative_name)
+            source.parent.mkdir(parents=True, exist_ok=True)
+            source.write_bytes(f"synthetic source: {relative_name}\n".encode())
         self.participant_codes = {f"P-CAFE{index:04X}" for index in range(10)}
         self.images = {}
         self.sessions = {}
@@ -74,6 +81,10 @@ class PilotGateTests(unittest.TestCase):
         (self.control / "consent-register.json").write_text(
             json.dumps(self.register), encoding="utf-8"
         )
+        self.approval_document = self.control / "partner-approval.pdf"
+        self.dpo_document = self.control / "dpo-review.pdf"
+        self.approval_document.write_bytes(b"synthetic approval document")
+        self.dpo_document.write_bytes(b"synthetic DPO review document")
         self.authorization = {
             "status": "active",
             "protocol_version": "0.1",
@@ -81,14 +92,37 @@ class PilotGateTests(unittest.TestCase):
             "dpo_review_reference": "CANARY_DPO_REF",
             "approval_date": date.today().isoformat(),
             "retention_until": (date.today() + timedelta(days=30)).isoformat(),
-            "approved_evaluator_sha256": hashlib.sha256(
-                self.evaluator.read_bytes()
+            "approved_git_commit": "a" * 40,
+            "approved_source_files": [
+                {
+                    "path": relative_name,
+                    "sha256": pilot_gate._sha256_lf(self.repo / relative_name),
+                }
+                for relative_name in self.source_paths
+            ],
+            "approval_document_sha256": hashlib.sha256(
+                self.approval_document.read_bytes()
+            ).hexdigest(),
+            "dpo_review_document_sha256": hashlib.sha256(
+                self.dpo_document.read_bytes()
             ).hexdigest(),
             "model_root_files": model_hashes,
         }
         self._write_authorization()
         self.acl_status = "restricted"
         self.removable = False
+        self.git_status = ""
+
+    def _git_runner(self, command, **kwargs):
+        if command[1:3] == ["rev-parse", "HEAD"]:
+            return subprocess.CompletedProcess(command, 0, "a" * 40 + "\n", "")
+        if command[1:3] == ["ls-files", "--error-unmatch"]:
+            return subprocess.CompletedProcess(
+                command, 0, "\n".join(self.source_paths), ""
+            )
+        if command[1:3] == ["status", "--porcelain"]:
+            return subprocess.CompletedProcess(command, 0, self.git_status, "")
+        return subprocess.CompletedProcess(command, 1, "", "")
 
     def tearDown(self):
         self.temporary.cleanup()
@@ -107,6 +141,7 @@ class PilotGateTests(unittest.TestCase):
             repo_root=self.repo,
             acl_check=lambda _path: self.acl_status,
             removable_check=lambda _path: self.removable,
+            git_runner=self._git_runner,
         )
 
     def _assert_category(self, category):
@@ -127,7 +162,11 @@ class PilotGateTests(unittest.TestCase):
                 "retention_expired_or_invalid",
                 {"retention_until": (date.today() - timedelta(days=1)).isoformat()},
             ),
-            ("evaluator_hash_mismatch", {"approved_evaluator_sha256": "0" * 64}),
+            ("git_commit_mismatch", {"approved_git_commit": "b" * 40}),
+            (
+                "approval_document_hash_mismatch",
+                {"approval_document_sha256": "0" * 64},
+            ),
         )
         for category, update in cases:
             with self.subTest(category=category, update=update):
@@ -137,6 +176,44 @@ class PilotGateTests(unittest.TestCase):
                 self._assert_category(category)
                 self.authorization = original
                 self._write_authorization()
+
+    def test_source_hashes_normalize_crlf_and_reject_each_changed_file(self):
+        with tempfile.TemporaryDirectory(dir=self.root) as directory:
+            lf_copy = Path(directory) / "lf.py"
+            crlf_copy = Path(directory) / "crlf.py"
+            lf_copy.write_bytes(b"line one\nline two\n")
+            crlf_copy.write_bytes(b"line one\r\nline two\r\n")
+            self.assertEqual(
+                pilot_gate._sha256_lf(lf_copy),
+                pilot_gate._sha256_lf(crlf_copy),
+            )
+        for relative_name in self.source_paths:
+            path = self.repo / relative_name
+            original = path.read_bytes()
+            with self.subTest(path=relative_name):
+                path.write_bytes(original + b"changed")
+                self._assert_category("source_file_hash_mismatch")
+                path.write_bytes(original)
+
+    def test_source_manifest_requires_clean_tracked_set_and_rejects_extra_files(self):
+        self.git_status = " M scripts/face_eval.py"
+        self._assert_category("source_files_modified")
+        self.git_status = ""
+
+        extra_file = self.repo / "face_auth" / "CANARY_EXTRA.py"
+        extra_file.write_text("synthetic extra module\n", encoding="utf-8")
+        _, errors = self._evaluate()
+        self.assertIn("source_manifest_mismatch", errors)
+        extra_file.unlink()
+
+    def test_source_manifest_must_list_exact_files(self):
+        self.authorization["approved_source_files"].pop()
+        self._write_authorization()
+        self._assert_category("source_manifest_mismatch")
+
+    def test_approval_documents_must_match_recorded_hashes(self):
+        self.approval_document.write_bytes(b"changed synthetic approval document")
+        self._assert_category("approval_document_hash_mismatch")
 
     def test_model_hashes_must_match_for_both_model_stacks(self):
         model_file = self.models / "models" / "auraface" / "glintr100.onnx"
@@ -285,57 +362,83 @@ class PilotGateTests(unittest.TestCase):
 
     def test_icacls_parser_rejects_other_principals_and_unreadable_acl(self):
         current = r"TESTHOST\pilot-user"
-        allowed, parsed = pilot_gate._parse_icacls(
-            f"{current}:(OI)(CI)(F)\n",
-            current,
-            "S-1-5-21-1",
+        status, counts = pilot_gate._parse_icacls(
+            f"{current}:(OI)(CI)(F)\n", current
         )
-        self.assertTrue(parsed)
-        self.assertTrue(allowed)
+        self.assertEqual(status, "PASS")
+        self.assertEqual(counts["principals"], 1)
 
-        allowed, parsed = pilot_gate._parse_icacls(
-            r"C:\PILOT_DATA TESTHOST\pilot-user:(OI)(CI)(F)"
-            + "\n"
-            + r"    TESTHOST\pilot-user:(I)(F)",
-            current,
-            "S-1-5-21-1",
-            path_prefix=r"C:\PILOT_DATA",
-        )
-        self.assertTrue(parsed)
-        self.assertTrue(allowed)
-
-        allowed, parsed = pilot_gate._parse_icacls(
-            f"{current}:(R)\nBUILTIN\\Users:(RX)\n",
-            current,
-            "S-1-5-21-1",
-        )
-        self.assertFalse(parsed)
-        self.assertFalse(allowed)
-        allowed, parsed = pilot_gate._parse_icacls(
-            r"TESTHOST\pilot-user:(F)" + "\n" + r"TESTHOST\unresolved:(R)",
-            current,
-            "S-1-5-21-1",
-            principal_sid_lookup=lambda principal: (
-                "S-1-5-21-1" if principal == current else None
+        for output, expected in (
+            (
+                f"{current}:(OI)(CI)(F)\nEveryone:(RX)\n",
+                "FAIL",
             ),
-        )
-        self.assertFalse(parsed)
-        self.assertFalse(allowed)
+            (f"{current}:(I)(F)\n", "FAIL"),
+            ("", "UNVERIFIED"),
+            ("Access is denied.\n", "UNVERIFIED"),
+            ("Erfolgreich verarbeitete Dateien: 1\n", "UNVERIFIED"),
+        ):
+            with self.subTest(expected=expected):
+                status, _ = pilot_gate._parse_icacls(output, current)
+                self.assertEqual(status, expected)
 
-        allowed, parsed = pilot_gate._parse_icacls(
-            "TESTHOST\\pilot-user:(F)\nTESTHOST\\other-user:(R)",
-            current,
-            "S-1-5-21-1",
-            principal_sid_lookup=lambda principal: (
-                "S-1-5-21-1" if principal == current else "S-1-5-21-2"
-            ),
+        status, counts = pilot_gate._parse_icacls(
+            f"{current}:(OI)(CI)(F)\nDOMAIN\\other:(RX)\n", current
         )
-        self.assertTrue(parsed)
-        self.assertFalse(allowed)
+        self.assertEqual(status, "FAIL")
+        self.assertEqual(counts["unexpected"], 1)
+
+        status, _ = pilot_gate._parse_icacls(
+            f"{current}:(OI)(CI)(R)\n", r"TESTHOST\another-user"
+        )
+        self.assertEqual(status, "FAIL")
+
+    def test_check_acl_command_prints_only_status_and_counts(self):
+        output = io.StringIO()
+        with (
+            patch.object(
+                pilot_gate,
+                "_data_acl_check",
+                return_value=(
+                    "PASS",
+                    {"entries": 2, "principals": 1, "inherited": 0, "unexpected": 0},
+                ),
+            ),
+            redirect_stdout(output),
+        ):
+            result = pilot_gate.main(["--check-acl", str(self.data)])
+        self.assertEqual(result, 0)
         self.assertEqual(
-            pilot_gate._parse_icacls("Successfully processed 1 files", current, "S-1"),
-            (False, False),
+            output.getvalue().strip(),
+            "PASS entries=2 principals=1 inherited=0 unexpected=0",
         )
+        self.assertNotIn("PILOT_CANARY", output.getvalue())
+
+    def test_optional_expected_principal_must_match_current_user(self):
+        current = r"TESTHOST\pilot-user"
+
+        def fake_run(command, **kwargs):
+            if command[0] == "whoami":
+                return subprocess.CompletedProcess(
+                    command, 0, f'"{current}","S-1-5-21-1"\n', ""
+                )
+            if command[0] == "icacls":
+                return subprocess.CompletedProcess(
+                    command, 0, f"{current}:(OI)(CI)(F)\n", ""
+                )
+            raise AssertionError("Unexpected subprocess command")
+
+        with patch.object(pilot_gate.subprocess, "run", side_effect=fake_run):
+            status, counts = pilot_gate._data_acl_check(self.data, current)
+        self.assertEqual(status, "PASS")
+        self.assertEqual(counts["principals"], 1)
+
+        with patch.object(pilot_gate.subprocess, "run", side_effect=fake_run):
+            status, counts = pilot_gate._data_acl_check(
+                self.data, r"TESTHOST\another-user"
+            )
+        self.assertEqual(status, "FAIL")
+        self.assertEqual(counts["unexpected"], 1)
 
     def test_cli_prints_counts_only_and_rejects_bypass_argument(self):
         identity_markers = [
@@ -358,9 +461,14 @@ class PilotGateTests(unittest.TestCase):
         ]
         output = io.StringIO()
         with (
-            patch.object(pilot_gate, "_data_acl_status", return_value="restricted"),
+            patch.object(
+                pilot_gate,
+                "_data_acl_check",
+                return_value=("PASS", {"entries": 1, "principals": 1}),
+            ),
             patch.object(pilot_gate, "_drive_is_removable", return_value=False),
             patch.object(pilot_gate, "REPO_ROOT", self.repo),
+            patch.object(pilot_gate.subprocess, "run", side_effect=self._git_runner),
             redirect_stdout(output),
         ):
             result = pilot_gate.main(arguments)

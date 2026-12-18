@@ -16,13 +16,24 @@ import re
 import subprocess
 import sys
 from datetime import date
-from typing import Callable
-from ctypes import wintypes
+from typing import Callable, Sequence
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 IMAGE_SUFFIXES = frozenset({".jpg", ".jpeg", ".png"})
 PARTICIPANT_CODE = re.compile(r"P-[A-F0-9]{8}", re.ASCII)
 SHA256 = re.compile(r"[a-fA-F0-9]{64}", re.ASCII)
+GIT_COMMIT = re.compile(r"[a-fA-F0-9]{40}", re.ASCII)
+FIXED_SOURCE_FILES = frozenset(
+    {
+        "scripts/face_eval.py",
+        "desktop_app/face_camera.py",
+        "requirements-face.lock.txt",
+    }
+)
+APPROVAL_DOCUMENTS = {
+    "approval_document_sha256": "partner-approval.pdf",
+    "dpo_review_document_sha256": "dpo-review.pdf",
+}
 REQUIRED_MODEL_FILES = frozenset(
     {
         "models/buffalo_l/.face_auth_manifest.json",
@@ -101,6 +112,155 @@ def _sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _sha256_lf(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes().replace(b"\r\n", b"\n")).hexdigest()
+
+
+def _source_file_paths(repo: Path) -> tuple[set[str], bool]:
+    face_auth = repo / "face_auth"
+    if not face_auth.is_dir() or face_auth.is_symlink():
+        return set(FIXED_SOURCE_FILES), False
+    entries = list(face_auth.iterdir())
+    if any(entry.is_symlink() or not entry.is_file() or entry.suffix != ".py" for entry in entries):
+        return set(FIXED_SOURCE_FILES), False
+    return set(FIXED_SOURCE_FILES).union(
+        entry.relative_to(repo).as_posix() for entry in entries
+    ), True
+
+
+def _git_output(
+    command: Sequence[str],
+    *,
+    cwd: Path,
+    runner: Callable[..., subprocess.CompletedProcess[str]],
+) -> str | None:
+    try:
+        result = runner(
+            list(command),
+            cwd=cwd,
+            check=False,
+            capture_output=True,
+            text=True,
+            errors="replace",
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if result.returncode != 0:
+        return None
+    return result.stdout.strip()
+
+
+def _check_source_manifest(
+    authorization: dict[str, object],
+    repo: Path,
+    errors: Counter[str],
+    *,
+    git_runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+) -> None:
+    if git_runner is None:
+        git_runner = subprocess.run
+    expected_commit = authorization.get("approved_git_commit")
+    current_commit = _git_output(
+        ("git", "rev-parse", "HEAD"), cwd=repo, runner=git_runner
+    )
+    if (
+        not isinstance(expected_commit, str)
+        or GIT_COMMIT.fullmatch(expected_commit) is None
+        or current_commit is None
+        or expected_commit.casefold() != current_commit.casefold()
+    ):
+        errors["git_commit_mismatch"] += 1
+
+    required_paths, valid_layout = _source_file_paths(repo)
+    if not valid_layout:
+        errors["source_manifest_invalid"] += 1
+    recorded = authorization.get("approved_source_files")
+    if not isinstance(recorded, list):
+        errors["source_manifest_invalid"] += 1
+        return
+
+    recorded_hashes: dict[str, str] = {}
+    for entry in recorded:
+        if (
+            not isinstance(entry, dict)
+            or set(entry) != {"path", "sha256"}
+            or not isinstance(entry.get("path"), str)
+            or not isinstance(entry.get("sha256"), str)
+            or SHA256.fullmatch(entry["sha256"]) is None
+        ):
+            errors["source_manifest_invalid"] += 1
+            continue
+        relative = Path(entry["path"])
+        relative_name = relative.as_posix()
+        if (
+            relative.is_absolute()
+            or ".." in relative.parts
+            or relative_name in recorded_hashes
+        ):
+            errors["source_manifest_invalid"] += 1
+            continue
+        recorded_hashes[relative_name] = entry["sha256"].casefold()
+
+    if set(recorded_hashes) != required_paths:
+        errors["source_manifest_mismatch"] += 1
+
+    if required_paths:
+        tracked = _git_output(
+            ("git", "ls-files", "--error-unmatch", "--", *sorted(required_paths)),
+            cwd=repo,
+            runner=git_runner,
+        )
+        if tracked is None:
+            errors["source_files_untracked"] += 1
+        status = _git_output(
+            (
+                "git",
+                "status",
+                "--porcelain",
+                "--untracked-files=no",
+                "--",
+                *sorted(required_paths),
+            ),
+            cwd=repo,
+            runner=git_runner,
+        )
+        if status is None:
+            errors["source_status_unverified"] += 1
+        elif status:
+            errors["source_files_modified"] += 1
+
+    for relative_name in sorted(required_paths & set(recorded_hashes)):
+        source_path = repo / Path(relative_name)
+        if source_path.is_symlink() or not source_path.is_file():
+            errors["source_file_hash_mismatch"] += 1
+            continue
+        try:
+            actual_hash = _sha256_lf(source_path)
+        except OSError:
+            errors["source_file_hash_mismatch"] += 1
+            continue
+        if actual_hash != recorded_hashes[relative_name]:
+            errors["source_file_hash_mismatch"] += 1
+
+
+def _check_approval_documents(
+    authorization: dict[str, object], control: Path, errors: Counter[str]
+) -> None:
+    for field, filename in APPROVAL_DOCUMENTS.items():
+        expected = authorization.get(field)
+        try:
+            actual = _sha256_file(control / filename)
+        except OSError:
+            actual = None
+        if (
+            not isinstance(expected, str)
+            or SHA256.fullmatch(expected) is None
+            or actual is None
+            or expected.casefold() != actual
+        ):
+            errors["approval_document_hash_mismatch"] += 1
+
+
 def _is_sync_root(path: Path) -> bool:
     if any(part.casefold() in SYNC_DIRECTORY_NAMES for part in path.parts):
         return True
@@ -142,114 +302,70 @@ def _parse_whoami(output: str) -> tuple[str, str] | None:
 
 
 def _parse_icacls(
-    output: str,
-    current_name: str,
-    current_sid: str,
-    principal_sid_lookup: Callable[[str], str | None] | None = None,
-    path_prefix: str | None = None,
-) -> tuple[bool, bool]:
-    principals: list[tuple[str, tuple[str, ...]]] = []
+    output: str, expected_principal: str
+) -> tuple[str, dict[str, int]]:
+    entries: list[tuple[str, tuple[str, ...]]] = []
+    counts: Counter[str] = Counter()
     for line in output.splitlines():
         normalized_line = line.strip()
-        if path_prefix and normalized_line.casefold().startswith(
-            path_prefix.casefold()
-        ):
-            normalized_line = normalized_line[len(path_prefix) :].lstrip(" :")
-        principal, separator, permissions = normalized_line.rpartition(":")
-        if not separator:
+        if not normalized_line:
             continue
-        permission_tokens = tuple(re.findall(r"\(([^()]*)\)", permissions))
-        if permission_tokens:
-            principals.append(
-                (principal.strip().strip('"').lstrip("*"), permission_tokens)
-            )
-    if not principals:
-        return False, False
-
-    for principal, _ in principals:
-        normalized = principal.casefold()
-        if normalized == current_name.casefold() or normalized == current_sid.casefold():
+        if "access is denied" in normalized_line.casefold():
+            return "UNVERIFIED", {}
+        if "(" not in normalized_line:
             continue
-        resolved_sid = (
-            principal_sid_lookup(principal)
-            if principal_sid_lookup is not None
-            else None
-        )
-        if resolved_sid is None:
-            return False, False
-        if resolved_sid.casefold() != current_sid.casefold():
-            return False, True
+        prefix, separator, _ = normalized_line.partition("(")
+        principal_prefix, principal_separator, _ = prefix.rpartition(":")
+        if not principal_separator:
+            return "UNVERIFIED", {}
+        principal = principal_prefix.split()[-1].strip().strip('"').lstrip("*")
+        permissions = "(" + normalized_line.partition("(")[2]
+        tokens = tuple(re.findall(r"\(([^()]*)\)", permissions))
+        if not principal or not tokens or "".join(
+            f"({token})" for token in tokens
+        ) != permissions:
+            return "UNVERIFIED", {}
+        entries.append((principal, tokens))
 
-    has_read_grant = any(
-        "DENY" not in tokens
-        and any(right in tokens for right in ("F", "M", "RX", "R"))
-        for _, tokens in principals
+    if not entries:
+        return "UNVERIFIED", {}
+
+    counts["entries"] = len(entries)
+    counts["principals"] = len({principal.casefold() for principal, _ in entries})
+    counts["inherited"] = sum(
+        "I" in tokens for _, tokens in entries
     )
-    return has_read_grant, True
+    normalized_expected = expected_principal.casefold()
+    forbidden_principals = {
+        "everyone",
+        "builtin\\users",
+        "users",
+        "nt authority\\authenticated users",
+        "authenticated users",
+        "s-1-1-0",
+        "s-1-5-32-545",
+        "s-1-5-11",
+    }
+    counts["unexpected"] = sum(
+        principal.casefold() != normalized_expected
+        or principal.casefold() in forbidden_principals
+        for principal, _ in entries
+    )
+    has_read_grant = any(
+        any(right in tokens for right in ("F", "M", "RX", "R"))
+        for principal, tokens in entries
+        if principal.casefold() == normalized_expected
+    )
+    if counts["inherited"] or counts["unexpected"] or not has_read_grant:
+        return "FAIL", dict(counts)
+    return "PASS", dict(counts)
 
 
-def _account_sid(account_name: str) -> str | None:
+def _data_acl_check(
+    path: Path, expected_principal: str | None = None
+) -> tuple[str, dict[str, int]]:
     if os.name != "nt":
-        return None
-    try:
-        advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
-        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        lookup = advapi32.LookupAccountNameW
-        lookup.argtypes = [
-            wintypes.LPCWSTR,
-            wintypes.LPCWSTR,
-            wintypes.LPVOID,
-            wintypes.LPDWORD,
-            wintypes.LPWSTR,
-            wintypes.LPDWORD,
-            wintypes.LPDWORD,
-        ]
-        lookup.restype = wintypes.BOOL
-        sid_size = wintypes.DWORD(0)
-        domain_size = wintypes.DWORD(0)
-        use = wintypes.DWORD(0)
-        lookup(
-            None,
-            account_name,
-            None,
-            ctypes.byref(sid_size),
-            None,
-            ctypes.byref(domain_size),
-            ctypes.byref(use),
-        )
-        if ctypes.get_last_error() != 122 or sid_size.value == 0:
-            return None
-        sid_buffer = ctypes.create_string_buffer(sid_size.value)
-        domain_buffer = ctypes.create_unicode_buffer(max(domain_size.value, 1))
-        if not lookup(
-            None,
-            account_name,
-            sid_buffer,
-            ctypes.byref(sid_size),
-            domain_buffer,
-            ctypes.byref(domain_size),
-            ctypes.byref(use),
-        ):
-            return None
-        convert_sid = advapi32.ConvertSidToStringSidW
-        convert_sid.argtypes = [wintypes.LPVOID, ctypes.POINTER(wintypes.LPWSTR)]
-        convert_sid.restype = wintypes.BOOL
-        sid_string = wintypes.LPWSTR()
-        if not convert_sid(sid_buffer, ctypes.byref(sid_string)):
-            return None
-        try:
-            return sid_string.value
-        finally:
-            kernel32.LocalFree.argtypes = [wintypes.HLOCAL]
-            kernel32.LocalFree.restype = wintypes.HLOCAL
-            kernel32.LocalFree(sid_string)
-    except (AttributeError, OSError, TypeError, ValueError):
-        return None
-
-
-def _data_acl_status(path: Path) -> str:
-    if os.name != "nt":
-        return "unverified"
+        return "UNVERIFIED", {}
     try:
         identity = subprocess.run(
             ["whoami", "/user", "/fo", "csv", "/nh"],
@@ -259,12 +375,15 @@ def _data_acl_status(path: Path) -> str:
             errors="replace",
         )
         if identity.returncode != 0:
-            return "unverified"
+            return "UNVERIFIED", {}
         parsed_identity = _parse_whoami(identity.stdout)
         if parsed_identity is None:
-            return "unverified"
+            return "UNVERIFIED", {}
+        principal = expected_principal or parsed_identity[0]
+        if principal.casefold() != parsed_identity[0].casefold():
+            return "FAIL", {"entries": 0, "principals": 0, "inherited": 0, "unexpected": 1}
         acl = subprocess.run(
-            ["icacls", str(path), "/C"],
+            ["icacls", str(path), "/T", "/C"],
             check=False,
             capture_output=True,
             text=True,
@@ -274,19 +393,15 @@ def _data_acl_status(path: Path) -> str:
             acl.returncode != 0
             or "access is denied" in (acl.stdout + acl.stderr).casefold()
         ):
-            return "unverified"
-        allowed, parsed = _parse_icacls(
-            acl.stdout,
-            parsed_identity[0],
-            parsed_identity[1],
-            principal_sid_lookup=_account_sid,
-            path_prefix=str(path),
-        )
-        if not parsed:
-            return "unverified"
-        return "restricted" if allowed else "not_restricted"
+            return "UNVERIFIED", {}
+        return _parse_icacls(acl.stdout, principal)
     except (OSError, subprocess.SubprocessError):
-        return "unverified"
+        return "UNVERIFIED", {}
+
+
+def _data_acl_status(path: Path) -> str:
+    status, _ = _data_acl_check(path)
+    return status
 
 
 def _load_authorization(control: Path, errors: Counter[str]) -> dict[str, object] | None:
@@ -303,10 +418,13 @@ def _load_authorization(control: Path, errors: Counter[str]) -> dict[str, object
 
 def _check_authorization(
     authorization: dict[str, object],
-    evaluator_path: Path,
+    repo: Path,
+    control: Path,
     model_root: Path,
     errors: Counter[str],
-) -> None:
+    *,
+    git_runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+) -> str | None:
     if authorization.get("status") != "active":
         errors["authorization_not_active"] += 1
 
@@ -334,18 +452,14 @@ def _check_authorization(
     except ValueError:
         errors["retention_expired_or_invalid"] += 1
 
-    approved_evaluator = authorization.get("approved_evaluator_sha256")
-    try:
-        actual_evaluator = _sha256_file(evaluator_path)
-    except OSError:
-        actual_evaluator = None
-    if (
-        not isinstance(approved_evaluator, str)
-        or SHA256.fullmatch(approved_evaluator) is None
-        or actual_evaluator is None
-        or approved_evaluator.casefold() != actual_evaluator
+    _check_source_manifest(authorization, repo, errors, git_runner=git_runner)
+    _check_approval_documents(authorization, control, errors)
+    expected_principal = authorization.get("expected_principal")
+    if expected_principal is not None and (
+        not isinstance(expected_principal, str) or _placeholder(expected_principal)
     ):
-        errors["evaluator_hash_mismatch"] += 1
+        errors["expected_principal_invalid"] += 1
+        expected_principal = None
 
     recorded_hashes = authorization.get("model_root_files")
     if not isinstance(recorded_hashes, dict) or not REQUIRED_MODEL_FILES.issubset(
@@ -377,6 +491,7 @@ def _check_authorization(
                 errors["model_hash_mismatch"] += 1
         except (OSError, RuntimeError):
             errors["model_hash_mismatch"] += 1
+    return expected_principal
 
 
 def _check_consent(
@@ -474,6 +589,7 @@ def evaluate_gate(
     repo_root: Path = REPO_ROOT,
     acl_check: Callable[[Path], str] | None = None,
     removable_check: Callable[[Path], bool | None] | None = None,
+    git_runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
 ) -> tuple[dict[str, int], dict[str, int]]:
     errors: Counter[str] = Counter()
     counts: Counter[str] = Counter()
@@ -520,12 +636,15 @@ def evaluate_gate(
         errors["invalid_model_root"] += 1
 
     authorization = _load_authorization(control, errors)
+    expected_principal = None
     if authorization is not None:
-        _check_authorization(
+        expected_principal = _check_authorization(
             authorization,
-            repo / "scripts" / "face_eval.py",
+            repo,
+            control,
             models,
             errors,
+            git_runner=git_runner,
         )
 
     participant_codes: set[str] = set()
@@ -565,10 +684,13 @@ def evaluate_gate(
 
     _check_consent(control, participant_codes, errors)
     _check_session_manifest(control, image_names, errors)
-    acl_status = _data_acl_status(data) if acl_check is None else acl_check(data)
-    if acl_status == "unverified":
+    if acl_check is None:
+        acl_status, _ = _data_acl_check(data, expected_principal)
+    else:
+        acl_status = acl_check(data)
+    if acl_status.casefold() == "unverified":
         errors["data_acl_unverified"] += 1
-    elif acl_status != "restricted":
+    elif acl_status.casefold() not in {"restricted", "pass"}:
         errors["data_acl_not_restricted"] += 1
     return dict(counts), dict(sorted(errors.items()))
 
@@ -580,12 +702,33 @@ class _ArgumentParser(argparse.ArgumentParser):
 
 def main(argv: list[str] | None = None) -> int:
     parser = _ArgumentParser(add_help=False)
-    parser.add_argument("--control-folder", required=True, type=Path)
-    parser.add_argument("--data-folder", required=True, type=Path)
-    parser.add_argument("--output-folder", required=True, type=Path)
-    parser.add_argument("--model-root", required=True, type=Path)
+    parser.add_argument("--control-folder", type=Path)
+    parser.add_argument("--data-folder", type=Path)
+    parser.add_argument("--output-folder", type=Path)
+    parser.add_argument("--model-root", type=Path)
+    parser.add_argument("--check-acl", type=Path)
     try:
         args = parser.parse_args(argv)
+        if args.check_acl is not None:
+            status, counts = _data_acl_check(args.check_acl)
+            print(
+                status
+                + "".join(
+                    f" {name}={counts.get(name, 0)}"
+                    for name in ("entries", "principals", "inherited", "unexpected")
+                )
+            )
+            return {"PASS": 0, "FAIL": 1, "UNVERIFIED": 2}[status]
+        if any(
+            value is None
+            for value in (
+                args.control_folder,
+                args.data_folder,
+                args.output_folder,
+                args.model_root,
+            )
+        ):
+            raise ValueError("invalid_arguments")
         counts, errors = evaluate_gate(
             args.control_folder,
             args.data_folder,

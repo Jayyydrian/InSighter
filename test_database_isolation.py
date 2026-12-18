@@ -1,13 +1,16 @@
 import os
 import subprocess
-import sys
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
 import database
-from test_support import assert_database_isolated, isolate_database
+from test_support import (
+    assert_database_isolated,
+    isolate_database,
+    nested_python_executable,
+)
 
 
 class DatabaseIsolationTests(unittest.TestCase):
@@ -39,7 +42,7 @@ class DatabaseIsolationTests(unittest.TestCase):
                 "test_support.assert_database_isolated()\n"
             )
             process = subprocess.run(
-                [sys.executable, "-c", script],
+                [nested_python_executable(), "-c", script],
                 cwd=project_root,
                 env=environment,
                 capture_output=True,

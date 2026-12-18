@@ -3,7 +3,6 @@ from pathlib import Path
 import sqlite3
 import socket
 import subprocess
-import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -11,7 +10,7 @@ from unittest.mock import patch
 import bcrypt
 import database
 from auth import hash_password, init_users_table, verify_password
-from test_support import TEST_SECRET, isolate_database
+from test_support import TEST_SECRET, isolate_database, nested_python_executable
 
 isolate_database()
 
@@ -94,7 +93,7 @@ class AccountRecoveryTest(unittest.TestCase):
             "USERPROFILE": str(Path(self.temp_dir.name) / "profile"),
         })
         command = [
-            sys.executable,
+            nested_python_executable(),
             str(PROJECT_ROOT / "scripts" / "reactivate_accounts.py"),
             *arguments,
         ]
@@ -293,7 +292,11 @@ class AccountRecoveryTest(unittest.TestCase):
             "USERPROFILE": str(Path(self.temp_dir.name) / "profile"),
         })
         child = subprocess.Popen(
-            [sys.executable, str(PROJECT_ROOT / "scripts" / "reactivate_accounts.py"), "list"],
+            [
+                nested_python_executable(),
+                str(PROJECT_ROOT / "scripts" / "reactivate_accounts.py"),
+                "list",
+            ],
             cwd=PROJECT_ROOT,
             env=env,
             stdout=subprocess.PIPE,

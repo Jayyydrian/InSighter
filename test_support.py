@@ -1,6 +1,8 @@
 import atexit
 from contextlib import contextmanager
 import os
+import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
@@ -12,6 +14,27 @@ _original_secrets = {
     name: os.environ.get(name)
     for name in _TEST_SECRET_NAMES
 }
+
+
+def nested_python_executable() -> str:
+    try:
+        subprocess.run(
+            [sys.executable, "-c", "pass"],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=10,
+        )
+    except OSError:
+        subprocess.run(
+            ["python", "-c", "pass"],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=10,
+        )
+        return "python"
+    return sys.executable
 
 
 def _restore_secrets(originals):

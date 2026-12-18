@@ -1,7 +1,6 @@
 import csv
 import os
 import subprocess
-import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -14,6 +13,7 @@ import cert_score
 from cert_adapter import build_feature_table, feature_table_to_events, load_ground_truth
 from cert_score import CERT_FEATURES, auc_metrics, calibrated_cutoffs, fbeta_threshold, score_cert, split_users, youden_threshold
 from model import FEATURES, _prepare_model_features
+from test_support import nested_python_executable
 
 
 def write_csv(path: Path, rows: list[dict[str, object]]) -> None:
@@ -104,7 +104,7 @@ else:
                 "USERPROFILE": str(profile),
             })
             result = subprocess.run(
-                [sys.executable, "-O", "-c", code],
+                [nested_python_executable(), "-O", "-c", code],
                 capture_output=True,
                 text=True,
                 check=False,

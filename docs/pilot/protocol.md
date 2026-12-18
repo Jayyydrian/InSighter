@@ -52,6 +52,29 @@ until answered.
 
 The approved authorization record must enumerate and hash the exact model-root files.
 Do not download or update models during an evaluation run.
+It must also record the exact Git commit and LF-normalized SHA-256 manifest for
+`scripts/face_eval.py`, every `face_auth/*.py` file,
+`desktop_app/face_camera.py`, and `requirements-face.lock.txt`. At run time, those
+tracked files must be clean and match the manifest. Store the approval and DPO review
+documents in the control folder as `partner-approval.pdf` and `dpo-review.pdf`; the
+authorization record holds their SHA-256 hashes.
+
+## Gate and enforcement limits
+
+The gate is an operational pre-run check, not an enforcement mechanism. It verifies
+the authorization record, approved source-file manifest, approval-document hashes,
+model hashes, consent/session manifests, locations, and ACL results at the time it
+runs. It cannot stop an operator from bypassing the gate, changing files afterward,
+or invoking the evaluator directly. Approval-document hashes make the approval
+traceable to particular file bytes; they do **not** authenticate who created or
+approved those files.
+
+Real enforcement depends on a separate standard Windows account that alone can read
+the data and run the evaluator, restrictive data ACLs, the administrator-managed
+outbound firewall rule for the evaluator interpreter, and independent human review.
+The approved repository checkout, virtual environment, and model files must be
+read-only to that account except where execution requires access. If those controls
+cannot be set up and verified, do not process real photographs.
 
 ## Data flow and sharing
 
@@ -62,7 +85,7 @@ approved collection + consent
 locked, ACL-restricted photo folder (codes and capture-time session labels only)
         |
         v
-offline evaluator (approved source hash + fixed model hashes; no network)
+offline evaluator (approved source manifest + fixed model hashes; firewall restricted)
         |
         v
 aggregate JSON in separate restricted output folder

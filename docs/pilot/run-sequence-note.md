@@ -13,7 +13,9 @@ as local placeholders.
 
 1. **Gate first.** From the repository root, run the gate as the first child through
    the wrapper. It must exit 0. It prints only participant/photo counts and category
-   errors. A failure means stop; do not proceed.
+   errors. A failure means stop; do not proceed. Its authorization must record the
+   exact source commit and hashes, plus hashes for `partner-approval.pdf` and
+   `dpo-review.pdf` in the external control folder.
 
    ```powershell
    & "<WRAPPER_SCRIPT>" -Command '& "<FACE_VENV_PYTHON>" scripts\pilot_gate.py --control-folder "<APPROVED_ROOT>\control" --data-folder "<APPROVED_ROOT>\data" --output-folder "<APPROVED_ROOT>\output" --model-root "<APPROVED_ROOT>\models"' -DatabasePath "<ISOLATION_ROOT>\gate.sqlite3" -Port 62401 -UserProfile "<ISOLATION_ROOT>\profile-gate"
@@ -56,7 +58,8 @@ as local placeholders.
 The `<FACE_VENV_PYTHON>` placeholder means the exact face-venv interpreter path, not
 whichever Python happens to be on `PATH`. The `--identity-disjoint-calibration` option
 must be included in both plan check and evaluation when that mode is approved.
-`scripts/face_eval.py` is
-unchanged and must match the approved hash. There is a time-of-check/time-of-use gap
+The gate compares the approved Git commit and LF-normalized source-file manifest;
+`scripts/face_eval.py` remains unchanged and is one entry in that manifest. There is
+a time-of-check/time-of-use gap
 between a pre-run gate and a later evaluator invocation; do not edit or replace the
 evaluator or model files between the gate and the run.

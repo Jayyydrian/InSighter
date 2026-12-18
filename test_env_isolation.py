@@ -1,7 +1,6 @@
 import ast
 import os
 import subprocess
-import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -85,7 +84,12 @@ class EnvironmentIsolationTests(unittest.TestCase):
                     if signing_key is not None:
                         environment["INSIGHTER_SECRET_KEY"] = signing_key
                     process = subprocess.run(
-                        [sys.executable, "-c", script, str(root)],
+                        [
+                            test_support.nested_python_executable(),
+                            "-c",
+                            script,
+                            str(root),
+                        ],
                         cwd=project_root,
                         env=environment,
                         capture_output=True,
@@ -98,6 +102,20 @@ class EnvironmentIsolationTests(unittest.TestCase):
                         msg=f"App import failed (stderr omitted to avoid env leakage): "
                         f"{bool(process.stderr)}",
                     )
+
+    def test_nested_python_falls_back_when_store_executable_cannot_spawn(self):
+        completed = subprocess.CompletedProcess(["python"], 0, "", "")
+        with (
+            patch.object(test_support.sys, "executable", "unavailable-store-alias"),
+            patch.object(
+                test_support.subprocess,
+                "run",
+                side_effect=[FileNotFoundError(), completed],
+            ) as mocked_run,
+        ):
+            executable = test_support.nested_python_executable()
+        self.assertEqual(executable, "python")
+        self.assertEqual(mocked_run.call_count, 2)
 
     def test_pseudonym_is_stable_and_secret_specific(self):
         with patch.dict(

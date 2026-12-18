@@ -1,14 +1,18 @@
 import json
 import os
 import subprocess
-import sys
 import tempfile
 import unittest
 from unittest.mock import patch, MagicMock
 
 import requests
 
-from test_support import create_test_user, isolate_database, temporary_database_path
+from test_support import (
+    create_test_user,
+    isolate_database,
+    nested_python_executable,
+    temporary_database_path,
+)
 
 DB_PATH = temporary_database_path()
 os.environ["INSIGHTER_DB_PATH"] = DB_PATH
@@ -155,7 +159,7 @@ class LlmAdvisorUnitTest(unittest.TestCase):
         child_environment.pop("INSIGHTER_OLLAMA_MODEL", None)
         model_name = subprocess.check_output(
             [
-                sys.executable,
+                nested_python_executable(),
                 "-c",
                 "import llm_advisor; print(llm_advisor.OLLAMA_MODEL)",
             ],
